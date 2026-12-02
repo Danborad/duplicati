@@ -63,9 +63,19 @@ namespace Duplicati.Library.Main
         public const string SYNC_SNAPSHOT_DISABLE_HARDLINKS_OPTION = "sync-snapshot-disable-hardlinks";
 
         /// <summary>
-        /// The name of the option that makes a sync delete remote files that no longer exist locally
+        /// The name of the option that makes a sync delete remote files and folders that no longer exist locally
         /// </summary>
         public const string SYNC_THEN_DELETE_OPTION = "sync-then-delete";
+
+        /// <summary>
+        /// The option that limits how many folder levels below a source a sync descends
+        /// </summary>
+        public const string SYNC_MAX_DEPTH_OPTION = "sync-max-depth";
+        /// <summary>
+        /// The name of the internal option the server uses to pass the source paths of the job,
+        /// joined with the path separator, so scripts see them in every operation and not only in a backup
+        /// </summary>
+        public const string BACKUP_SOURCES_OPTION = "backup-sources";
         /// <summary>
         /// The default file hash algorithm
         /// </summary>
@@ -375,6 +385,11 @@ namespace Duplicati.Library.Main
         /// The default percentage of the backup size to sample in a restore test
         /// </summary>
         private const string DEFAULT_RESTORE_TEST_SAMPLE_PERCENT = "5";
+
+        /// <summary>
+        /// The name of the file that holds exclusion rules for the folder it is in
+        /// </summary>
+        private const string DEFAULT_EXCLUSION_FILE_NAME = ".duplicati-ignore";
         /// <summary>
         /// The default rolling window for a restore test
         /// </summary>
@@ -407,7 +422,8 @@ namespace Duplicati.Library.Main
         /// Returns a list of strings that are not supported on the commandline as options, but used internally
         /// </summary>
         public static string[] InternalOptions => [
-                    "main-action"
+                    "main-action",
+                    BACKUP_SOURCES_OPTION
                 ];
 
         /// <summary>
@@ -477,6 +493,7 @@ namespace Duplicati.Library.Main
         [
             new CommandLineArgument("dblock-size", CommandLineArgument.ArgumentType.Size, Strings.Options.DblocksizeShort, Strings.Options.DblocksizeLong, DEFAULT_VOLUME_SIZE, ["remote-volume-size"]),
             new CommandLineArgument("auto-cleanup", CommandLineArgument.ArgumentType.Boolean, Strings.Options.AutocleanupShort, Strings.Options.AutocleanupLong, "false"),
+            new CommandLineArgument("auto-recreate-missing-db", CommandLineArgument.ArgumentType.Boolean, Strings.Options.AutoRecreateMissingDbShort, Strings.Options.AutoRecreateMissingDbLong, "false"),
 
             new CommandLineArgument("control-files", CommandLineArgument.ArgumentType.Path, Strings.Options.ControlfilesShort, Strings.Options.ControlfilesLong),
             new CommandLineArgument("skip-file-hash-checks", CommandLineArgument.ArgumentType.Boolean, Strings.Options.SkipfilehashchecksShort, Strings.Options.SkipfilehashchecksLong, "false"),
@@ -489,14 +506,18 @@ namespace Duplicati.Library.Main
             new CommandLineArgument("list-prefix-only", CommandLineArgument.ArgumentType.Boolean, Strings.Options.ListprefixonlyShort, Strings.Options.ListprefixonlyLong, "false"),
             new CommandLineArgument("soft-delete-prefix", CommandLineArgument.ArgumentType.String, Strings.Options.SoftdeleteprefixShort, Strings.Options.SoftdeleteprefixLong),
             new CommandLineArgument("prevent-backend-rename", CommandLineArgument.ArgumentType.Boolean, Strings.Options.PreventbackendrenameShort, Strings.Options.PreventbackendrenameLong, "false"),
+            new CommandLineArgument("truncate-before-delete", CommandLineArgument.ArgumentType.Boolean, Strings.Options.TruncatebeforedeleteShort, Strings.Options.TruncatebeforedeleteLong, "false"),
             new CommandLineArgument("list-folder-contents", CommandLineArgument.ArgumentType.Boolean, Strings.Options.ListfoldercontentsShort, Strings.Options.ListfoldercontentsLong, "false"),
+            new CommandLineArgument("list-missing-from-source", CommandLineArgument.ArgumentType.Boolean, Strings.Options.ListmissingfromsourceShort, Strings.Options.ListmissingfromsourceLong, "false"),
             new CommandLineArgument("list-sets-only", CommandLineArgument.ArgumentType.Boolean, Strings.Options.ListsetsonlyShort, Strings.Options.ListsetsonlyLong, "false"),
             new CommandLineArgument("disable-autocreate-folder", CommandLineArgument.ArgumentType.Boolean, Strings.Options.DisableautocreatefolderShort, Strings.Options.DisableautocreatefolderLong, "false"),
             new CommandLineArgument("allow-missing-source", CommandLineArgument.ArgumentType.Boolean, Strings.Options.AllowmissingsourceShort, Strings.Options.AllowmissingsourceLong, "false"),
             new CommandLineArgument("abort-if-source-missing", CommandLineArgument.ArgumentType.Boolean, Strings.Options.AbortifsourcemissingShort, Strings.Options.AbortifsourcemissingLong, "false"),
+            new CommandLineArgument("keep-missing-sources", CommandLineArgument.ArgumentType.Boolean, Strings.Options.KeepmissingsourcesShort, Strings.Options.KeepmissingsourcesLong, "false"),
             new CommandLineArgument("prevent-empty-source", CommandLineArgument.ArgumentType.Boolean, Strings.Options.PreventemptysourceShort, Strings.Options.PreventemptysourceLong, "false"),
 
             new CommandLineArgument("disable-filetime-check", CommandLineArgument.ArgumentType.Boolean, Strings.Options.DisablefiletimecheckShort, Strings.Options.DisablefiletimecheckLong, "false"),
+            new CommandLineArgument("disable-filetime-check-for", CommandLineArgument.ArgumentType.String, Strings.Options.DisablefiletimecheckforShort, Strings.Options.DisablefiletimecheckforLong),
             new CommandLineArgument("check-filetime-only", CommandLineArgument.ArgumentType.Boolean, Strings.Options.CheckfiletimeonlyShort, Strings.Options.CheckfiletimeonlyLong, "false"),
             new CommandLineArgument("disable-time-tolerance", CommandLineArgument.ArgumentType.Boolean, Strings.Options.DisabletimetoleranceShort, Strings.Options.DisabletimetoleranceLong, "false"),
 
@@ -504,6 +525,7 @@ namespace Duplicati.Library.Main
             new CommandLineArgument("thread-priority", CommandLineArgument.ArgumentType.Enumeration, Strings.Options.ThreadpriorityShort, Strings.Options.ThreadpriorityLong, "normal", null, new string[] {"highest", "high", "abovenormal", "normal", "belownormal", "low", "lowest", "idle" }, Strings.Options.ThreadpriorityDeprecated),
 
             new CommandLineArgument("prefix", CommandLineArgument.ArgumentType.String, Strings.Options.PrefixShort, Strings.Options.PrefixLong, "duplicati"),
+            new CommandLineArgument(DynamicLoader.RemoteFilenameSuffixBackend.OptionName, CommandLineArgument.ArgumentType.String, Strings.Options.RemotefilenamesuffixShort, Strings.Options.RemotefilenamesuffixLong),
 
             new CommandLineArgument("passphrase", CommandLineArgument.ArgumentType.Password, Strings.Options.PassphraseShort, Strings.Options.PassphraseLong),
             new CommandLineArgument("new-passphrase", CommandLineArgument.ArgumentType.Password, Strings.Options.PassphraseShort, Strings.Options.PassphraseLong),
@@ -521,10 +543,14 @@ namespace Duplicati.Library.Main
 
             new CommandLineArgument("throttle-upload", CommandLineArgument.ArgumentType.Size, Strings.Options.ThrottleuploadShort, Strings.Options.ThrottleuploadLong, "0kb"),
             new CommandLineArgument("throttle-download", CommandLineArgument.ArgumentType.Size, Strings.Options.ThrottledownloadShort, Strings.Options.ThrottledownloadLong, "0kb"),
+            new CommandLineArgument("throttle-upload-schedule", CommandLineArgument.ArgumentType.String, Strings.Options.ThrottleuploadscheduleShort, Strings.Options.ThrottleuploadscheduleLong("throttle-upload")),
+            new CommandLineArgument("throttle-download-schedule", CommandLineArgument.ArgumentType.String, Strings.Options.ThrottledownloadscheduleShort, Strings.Options.ThrottledownloadscheduleLong("throttle-download")),
             new CommandLineArgument("max-upload-per-run", CommandLineArgument.ArgumentType.Size, Strings.Options.MaxUploadPerRunShort, Strings.Options.MaxUploadPerRunLong),
+            new CommandLineArgument("max-backup-runtime", CommandLineArgument.ArgumentType.Timespan, Strings.Options.MaxBackupRuntimeShort, Strings.Options.MaxBackupRuntimeLong),
             new CommandLineArgument("throttle-disabled", CommandLineArgument.ArgumentType.Boolean, Strings.Options.DisablethrottleShort, Strings.Options.DisablethrottleLong, "false"),
             new CommandLineArgument("throttle-disabled-backends", CommandLineArgument.ArgumentType.String, Strings.Options.DisablethrottlebackendsShort, Strings.Options.DisablethrottlebackendsLong("throttle-disabled"), DEFAULT_THROTTLE_DISABLED_BACKENDS),
             new CommandLineArgument("skip-files-larger-than", CommandLineArgument.ArgumentType.Size, Strings.Options.SkipfileslargerthanShort, Strings.Options.SkipfileslargerthanLong),
+            new CommandLineArgument("skip-files-smaller-than", CommandLineArgument.ArgumentType.Size, Strings.Options.SkipfilessmallerthanShort, Strings.Options.SkipfilessmallerthanLong),
             new CommandLineArgument("skip-files-modified-before", CommandLineArgument.ArgumentType.DateTime, Strings.Options.SkipfilesmodifiedbeforeShort, Strings.Options.SkipfilesmodifiedbeforeLong),
             new CommandLineArgument("skip-files-modified-after", CommandLineArgument.ArgumentType.DateTime, Strings.Options.SkipfilesmodifiedafterShort, Strings.Options.SkipfilesmodifiedafterLong),
 
@@ -584,6 +610,7 @@ namespace Duplicati.Library.Main
             new CommandLineArgument("full-result", CommandLineArgument.ArgumentType.Boolean, Strings.Options.FullresultShort, Strings.Options.FullresultLong, "false", new string[] { "full-results" }),
 
             new CommandLineArgument("overwrite", CommandLineArgument.ArgumentType.Boolean, Strings.Options.OverwriteShort, Strings.Options.OverwriteLong, "false"),
+            new CommandLineArgument("skip-existing-files", CommandLineArgument.ArgumentType.Boolean, Strings.Options.SkipexistingfilesShort, Strings.Options.SkipexistingfilesLong("overwrite"), "false"),
 
             new CommandLineArgument("dbpath", CommandLineArgument.ArgumentType.Path, Strings.Options.DbpathShort, Strings.Options.DbpathLong),
             new CommandLineArgument("blocksize", CommandLineArgument.ArgumentType.Size, Strings.Options.BlocksizeShort, Strings.Options.BlocksizeLong, DEFAULT_BLOCKSIZE),
@@ -625,6 +652,8 @@ namespace Duplicati.Library.Main
             new CommandLineArgument("keep-time", CommandLineArgument.ArgumentType.Timespan, Strings.Options.KeeptimeShort, Strings.Options.KeeptimeLong),
             new CommandLineArgument("remote-file-lock-duration", CommandLineArgument.ArgumentType.Timespan, Strings.Options.RemotefilelockdurationShort, Strings.Options.RemotefilelockdurationLong),
             new CommandLineArgument("retention-policy", CommandLineArgument.ArgumentType.String, Strings.Options.RetentionPolicyShort, Strings.Options.RetentionPolicyLong),
+            new CommandLineArgument("retention-policy-minimum-versions", CommandLineArgument.ArgumentType.Integer, Strings.Options.RetentionPolicyMinimumVersionsShort, Strings.Options.RetentionPolicyMinimumVersionsLong, "0"),
+            new CommandLineArgument("retention-policy-delete-partials", CommandLineArgument.ArgumentType.Boolean, Strings.Options.RetentionPolicyDeletePartialsShort, Strings.Options.RetentionPolicyDeletePartialsLong, "false"),
             new CommandLineArgument("upload-verification-file", CommandLineArgument.ArgumentType.Boolean, Strings.Options.UploadverificationfileShort, Strings.Options.UploadverificationfileLong, "false"),
             new CommandLineArgument("allow-passphrase-change", CommandLineArgument.ArgumentType.Boolean, Strings.Options.AllowpassphrasechangeShort, Strings.Options.AllowpassphrasechangeLong, "false"),
             new CommandLineArgument("no-local-blocks", CommandLineArgument.ArgumentType.Boolean, Strings.Options.NolocalblocksShort, Strings.Options.NolocalblocksLong, "false", null, null, Strings.Options.NolocalblocksDeprecated("restore-with-local-blocks")),
@@ -635,7 +664,7 @@ namespace Duplicati.Library.Main
             new CommandLineArgument("log-retention", CommandLineArgument.ArgumentType.Timespan, Strings.Options.LogretentionShort, Strings.Options.LogretentionLong, DEFAULT_LOG_RETENTION),
 
             new CommandLineArgument("repair-only-paths", CommandLineArgument.ArgumentType.Boolean, Strings.Options.RepaironlypathsShort, Strings.Options.RepaironlypathsLong, "false"),
-            new CommandLineArgument("repair-force-block-use", CommandLineArgument.ArgumentType.Boolean, Strings.Options.RepaironlypathsShort, Strings.Options.RepaironlypathsLong, "false"),
+            new CommandLineArgument("repair-force-block-use", CommandLineArgument.ArgumentType.Boolean, Strings.Options.RepairforceblockuseShort, Strings.Options.RepairforceblockuseLong, "false"),
             new CommandLineArgument("repair-ignore-outdated-database", CommandLineArgument.ArgumentType.Boolean, Strings.Options.RepairignoreoutdateddatabaseShort, Strings.Options.RepairignoreoutdateddatabaseLong, "false"),
             new CommandLineArgument("force-locale", CommandLineArgument.ArgumentType.String, Strings.Options.ForcelocaleShort, Strings.Options.ForcelocaleLong),
             new CommandLineArgument("force-actual-date", CommandLineArgument.ArgumentType.Boolean, Strings.Options.ForceActualDateShort, Strings.Options.ForceActualDateLong, "false"),
@@ -648,15 +677,16 @@ namespace Duplicati.Library.Main
             new CommandLineArgument("auto-vacuum", CommandLineArgument.ArgumentType.Boolean, Strings.Options.AutoVacuumShort, Strings.Options.AutoVacuumLong, "false"),
             new CommandLineArgument("disable-file-scanner", CommandLineArgument.ArgumentType.Boolean, Strings.Options.DisablefilescannerShort, Strings.Options.DisablefilescannerLong, "false"),
             new CommandLineArgument("disable-filelist-consistency-checks", CommandLineArgument.ArgumentType.Boolean, Strings.Options.DisablefilelistconsistencychecksShort, Strings.Options.DisablefilelistconsistencychecksLong, "false"),
-            new CommandLineArgument("disable-on-battery", CommandLineArgument.ArgumentType.Boolean, Strings.Options.DisableOnBatteryShort, Strings.Options.DisableOnBatteryLong, "false"),
 
             new CommandLineArgument("exclude-empty-folders", CommandLineArgument.ArgumentType.Boolean, Strings.Options.ExcludeemptyfoldersShort, Strings.Options.ExcludeemptyfoldersLong, "false"),
             new CommandLineArgument("one-file-system", CommandLineArgument.ArgumentType.Boolean, Strings.Options.OnefilesystemShort, Strings.Options.OnefilesystemLong, "false"),
             new CommandLineArgument("ignore-filenames", CommandLineArgument.ArgumentType.Path, Strings.Options.IgnorefilenamesShort, Strings.Options.IgnorefilenamesLong, "CACHEDIR.TAG"),
+            new CommandLineArgument("exclusion-file-name", CommandLineArgument.ArgumentType.String, Strings.Options.ExclusionfilenameShort, Strings.Options.ExclusionfilenameLong, DEFAULT_EXCLUSION_FILE_NAME),
             new CommandLineArgument("restore-symlink-metadata", CommandLineArgument.ArgumentType.Boolean, Strings.Options.RestoresymlinkmetadataShort, Strings.Options.RestoresymlinkmetadataLong, "false"),
             new CommandLineArgument("rebuild-missing-dblock-files", CommandLineArgument.ArgumentType.Boolean, Strings.Options.RebuildmissingdblockfilesShort, Strings.Options.RebuildmissingdblockfilesLong, "false"),
             new CommandLineArgument("disable-partial-dblock-recovery", CommandLineArgument.ArgumentType.Boolean, Strings.Options.DisablePartialDblockRecoveryShort, Strings.Options.DisablePartialDblockRecoveryLong, "false"),
             new CommandLineArgument("disable-replace-missing-metadata", CommandLineArgument.ArgumentType.Boolean, Strings.Options.DisableReplaceMissingMetadataShort, Strings.Options.DisableReplaceMissingMetadataLong, "false"),
+            new CommandLineArgument("purge-damaged-volumes", CommandLineArgument.ArgumentType.Boolean, Strings.Options.PurgeDamagedVolumesShort, Strings.Options.PurgeDamagedVolumesLong, "false"),
             new CommandLineArgument("reduced-purge-statistics", CommandLineArgument.ArgumentType.Boolean, Strings.Options.ReducedPurgeStatisticsShort, Strings.Options.ReducedPurgeStatisticsLong, "false"),
             new CommandLineArgument("repair-refresh-lock-info", CommandLineArgument.ArgumentType.Boolean, Strings.Options.RepairRefreshLockInfoShort, Strings.Options.RepairRefreshLockInfoLong, "false"),
             new CommandLineArgument("refresh-lock-info-complete", CommandLineArgument.ArgumentType.Boolean, Strings.Options.RefreshLockInfoCompleteShort, Strings.Options.RefreshLockInfoCompleteLong, "false"),
@@ -678,7 +708,10 @@ namespace Duplicati.Library.Main
             new CommandLineArgument("restore-file-processors", CommandLineArgument.ArgumentType.Integer, Strings.Options.RestoreFileprocessorsShort, Strings.Options.RestoreFileprocessorsLong, DEFAULT_RESTORE_FILE_PROCESSORS.ToString()),
             new CommandLineArgument("restore-all-files", CommandLineArgument.ArgumentType.Enumeration, Strings.Options.RestoreAllFilesShort, Strings.Options.RestoreAllFilesLong("restore-path"), nameof(RestoreAllFilesMode.False), null, Enum.GetNames(typeof(RestoreAllFilesMode))),
             new CommandLineArgument("restore-legacy", CommandLineArgument.ArgumentType.Boolean, Strings.Options.RestoreLegacyShort, Strings.Options.RestoreLegacyLong, "false"),
+            new CommandLineArgument("disable-fast-direct-restore", CommandLineArgument.ArgumentType.Boolean, Strings.Options.DisableFastDirectRestoreShort, Strings.Options.DisableFastDirectRestoreLong, "false"),
+            new CommandLineArgument("restore-files-modified-after", CommandLineArgument.ArgumentType.DateTime, Strings.Options.RestoreFilesModifiedAfterShort, Strings.Options.RestoreFilesModifiedAfterLong),
             new CommandLineArgument("restore-preallocate-size", CommandLineArgument.ArgumentType.Boolean, Strings.Options.RestorePreallocateSizeShort, Strings.Options.RestorePreallocateSizeLong, "false"),
+            new CommandLineArgument("restore-temp-tables-on-disk", CommandLineArgument.ArgumentType.Boolean, Strings.Options.RestoreTempTablesOnDiskShort, Strings.Options.RestoreTempTablesOnDiskLong, "false"),
             new CommandLineArgument("restore-volume-cache-hint", CommandLineArgument.ArgumentType.Size, Strings.Options.RestoreVolumeCacheHintShort, Strings.Options.RestoreVolumeCacheHintLong, DEFAULT_RESTORE_VOLUME_CACHE_HINT),
             new CommandLineArgument("restore-volume-cache-min-free", CommandLineArgument.ArgumentType.Size, Strings.Options.RestoreVolumeCacheMinFreeShort, Strings.Options.RestoreVolumeCacheMinFreeLong, DEFAULT_RESTORE_VOLUME_CACHE_MIN_FREE),
             new CommandLineArgument("restore-volume-decompressors", CommandLineArgument.ArgumentType.Integer, Strings.Options.RestoreVolumeDecompressorsShort, Strings.Options.RestoreVolumeDecompressorsLong, DEFAULT_RESTORE_VOLUME_DECOMPRESSORS.ToString()),
@@ -699,6 +732,7 @@ namespace Duplicati.Library.Main
             new CommandLineArgument(SYNC_SNAPSHOT_FOLDERS_OPTION, CommandLineArgument.ArgumentType.Boolean, Strings.Options.SyncSnapshotFoldersShort, Strings.Options.SyncSnapshotFoldersLong(SYNC_THEN_DELETE_OPTION, SYNC_KEEP_SNAPSHOTS_OPTION, SYNC_SNAPSHOT_DISABLE_HARDLINKS_OPTION), "false"),
             new CommandLineArgument(SYNC_SNAPSHOT_DISABLE_HARDLINKS_OPTION, CommandLineArgument.ArgumentType.Boolean, Strings.Options.SyncSnapshotDisableHardlinksShort, Strings.Options.SyncSnapshotDisableHardlinksLong(SYNC_SNAPSHOT_FOLDERS_OPTION), "false"),
             new CommandLineArgument(SYNC_KEEP_SNAPSHOTS_OPTION, CommandLineArgument.ArgumentType.Integer, Strings.Options.SyncKeepSnapshotsShort, Strings.Options.SyncKeepSnapshotsLong(SYNC_SNAPSHOT_FOLDERS_OPTION), "0"),
+            new CommandLineArgument(SYNC_MAX_DEPTH_OPTION, CommandLineArgument.ArgumentType.Integer, Strings.Options.SyncMaxDepthShort, Strings.Options.SyncMaxDepthLong),
 
             new CommandLineArgument("restore-test-mode", CommandLineArgument.ArgumentType.Enumeration, Strings.Options.RestoreTestModeShort, Strings.Options.RestoreTestModeLong("restore-test-sample-count", "restore-test-sample-percent", "restore-test-rolling-window"), Enum.GetName(typeof(RestoreTestMode), RestoreTestMode.RandomFiles), null, Enum.GetNames(typeof(RestoreTestMode))),
             new CommandLineArgument("restore-test-sample-count", CommandLineArgument.ArgumentType.Integer, Strings.Options.RestoreTestSampleCountShort, Strings.Options.RestoreTestSampleCountLong, DEFAULT_RESTORE_TEST_SAMPLE_COUNT.ToString()),
@@ -765,6 +799,20 @@ namespace Duplicati.Library.Main
         }
 
         /// <summary>
+        /// Gets the size a file must reach to be backed up, or 0 to not skip small files
+        /// </summary>
+        public long SkipFilesSmallerThan
+        {
+            get
+            {
+                var value = m_options.GetValueOrDefault("skip-files-smaller-than");
+                return string.IsNullOrWhiteSpace(value)
+                    ? 0
+                    : Library.Utility.Sizeparser.ParseSize(value, "mb");
+            }
+        }
+
+        /// <summary>
         /// Gets the time before which a file must have been modified to be skipped, in UTC, or <c>null</c> to not skip by time
         /// </summary>
         public DateTime? SkipFilesModifiedBefore => GetModifiedTimeLimit("skip-files-modified-before");
@@ -773,6 +821,11 @@ namespace Duplicati.Library.Main
         /// Gets the time after which a file must have been modified to be skipped, in UTC, or <c>null</c> to not skip by time
         /// </summary>
         public DateTime? SkipFilesModifiedAfter => GetModifiedTimeLimit("skip-files-modified-after");
+
+        /// <summary>
+        /// Gets the time a file must have been modified at or after to be restored, in UTC, or <c>null</c> to restore files regardless of their modification time
+        /// </summary>
+        public DateTime? RestoreFilesModifiedAfter => GetModifiedTimeLimit("restore-files-modified-after");
 
         /// <summary>
         /// Gets a value indicating if a modification time limit is given relative to now, such as 1W,
@@ -818,6 +871,11 @@ namespace Duplicati.Library.Main
         /// A value indicating if orphan files are deleted automatically
         /// </summary>
         public bool AutoCleanup => GetBool("auto-cleanup");
+
+        /// <summary>
+        /// Gets a value indicating if a backup recreates a missing local database from the destination first
+        /// </summary>
+        public bool AutoRecreateMissingDb => GetBool("auto-recreate-missing-db");
 
         /// <summary>
         /// A value indicating if we are running in unittest mode
@@ -906,6 +964,11 @@ namespace Duplicati.Library.Main
         public bool ListFolderContents => GetBool("list-folder-contents");
 
         /// <summary>
+        /// A value indicating if a list of files only has the files that are not at their path on this machine
+        /// </summary>
+        public bool ListMissingFromSource => GetBool("list-missing-from-source");
+
+        /// <summary>
         /// A value indicating that only filesets are returned
         /// </summary>
         public bool ListSetsOnly => GetBool("list-sets-only");
@@ -914,6 +977,12 @@ namespace Duplicati.Library.Main
         /// A value indicating if file time checks are skipped
         /// </summary>
         public bool DisableFiletimeCheck => GetBool("disable-filetime-check");
+
+        /// <summary>
+        /// The files that are scanned for changes even when their timestamp, size and metadata are unchanged
+        /// </summary>
+        public IFilter DisableFiletimeCheckFor
+            => new FilterExpression(m_options.GetValueOrDefault("disable-filetime-check-for")?.Split(System.IO.Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries));
 
         /// <summary>
         /// A value indicating if only the file timestamp is checked (ignoring metadata and file size) when deciding to scan a file
@@ -1014,6 +1083,16 @@ namespace Duplicati.Library.Main
                 return Library.Utility.Timeparser.ParseTimeSpan(value);
             }
         }
+
+        /// <summary>
+        /// Gets the minimum number of full versions the retention policy must leave; 0 disables the minimum
+        /// </summary>
+        public int RetentionPolicyMinimumVersions => Math.Max(0, GetInt("retention-policy-minimum-versions", 0));
+
+        /// <summary>
+        /// Gets a value indicating if the retention policy deletes the partial backups that have a full backup before and after them
+        /// </summary>
+        public bool RetentionPolicyDeletePartials => GetBool("retention-policy-delete-partials");
 
         /// <summary>
         /// Gets the time frames and intervals for the retention policy
@@ -1220,6 +1299,18 @@ namespace Duplicati.Library.Main
         }
 
         /// <summary>
+        /// Gets how long a backup may run before it stops after the current file, or <see cref="TimeSpan.Zero"/> for no limit
+        /// </summary>
+        public TimeSpan MaxBackupRuntime
+        {
+            get
+            {
+                var value = Library.Utility.Utility.ParseTimespanOption(m_options, "max-backup-runtime", "0");
+                return value < TimeSpan.Zero ? TimeSpan.Zero : value;
+            }
+        }
+
+        /// <summary>
         /// Gets or sets the max download speed in bytes pr. second
         /// </summary>
         public long MaxDownloadPrSecond
@@ -1235,6 +1326,16 @@ namespace Duplicati.Library.Main
                     m_options["throttle-download"] = value <= 0 ? "" : $"{value}b";
             }
         }
+
+        /// <summary>
+        /// The upload limits for times of the day, as written in the option
+        /// </summary>
+        public string? ThrottleUploadSchedule => m_options.GetValueOrDefault("throttle-upload-schedule");
+
+        /// <summary>
+        /// The download limits for times of the day, as written in the option
+        /// </summary>
+        public string? ThrottleDownloadSchedule => m_options.GetValueOrDefault("throttle-download-schedule");
 
         /// <summary>
         /// A value indicating if the throttling is disabled
@@ -1519,6 +1620,11 @@ namespace Duplicati.Library.Main
         public bool Overwrite => GetBool("overwrite");
 
         /// <summary>
+        /// A value indicating that a restore leaves the files that already exist in the target as they are
+        /// </summary>
+        public bool SkipExistingFiles => GetBool("skip-existing-files");
+
+        /// <summary>
         /// Gets the total size in bytes that the backup should use, returns -1 if there is no upper limit
         /// </summary>
         public long QuotaSize
@@ -1554,6 +1660,11 @@ namespace Duplicati.Library.Main
         /// Gets a flag indicating if the backend rename operation should be avoided
         /// </summary>
         public bool PreventBackendRename => GetBool("prevent-backend-rename");
+
+        /// <summary>
+        /// Gets a flag indicating if a file that fails to delete should be truncated and the delete retried
+        /// </summary>
+        public bool TruncateBeforeDelete => GetBool("truncate-before-delete");
 
         /// <summary>
         /// Gets the display name of the backup
@@ -1740,6 +1851,19 @@ namespace Duplicati.Library.Main
                 return v.Split(new char[] { System.IO.Path.PathSeparator }, StringSplitOptions.RemoveEmptyEntries);
             }
         }
+
+        /// <summary>
+        /// The name of the file that holds exclusion rules for the folder it is in, or null if such files are not read
+        /// </summary>
+        public string? ExclusionFileName
+        {
+            get
+            {
+                if (!m_options.TryGetValue("exclusion-file-name", out var v))
+                    v = DEFAULT_EXCLUSION_FILE_NAME;
+                return string.IsNullOrWhiteSpace(v) ? null : v.Trim();
+            }
+        }
         /// <summary>
         /// Alternate restore path
         /// </summary>
@@ -1826,6 +1950,11 @@ namespace Duplicati.Library.Main
         /// Gets a flag indicating if empty source elements should cause backups to fail
         /// </summary>
         public bool PreventEmptySource => GetBool("prevent-empty-source");
+
+        /// <summary>
+        /// Gets a flag indicating if the files of a missing source are kept as they were in the previous version
+        /// </summary>
+        public bool KeepMissingSources => GetBool("keep-missing-sources");
 
         /// <summary>
         /// Gets a value indicating if a verification file should be uploaded after changing the remote store
@@ -1953,12 +2082,6 @@ namespace Duplicati.Library.Main
         public bool DisableFilelistConsistencyChecks => GetBool("disable-filelist-consistency-checks");
 
         /// <summary>
-        /// Gets a flag indicating whether the backup should be disabled when on battery power.
-        /// </summary>
-        /// <value><c>true</c> if the backup should be disabled when on battery power; otherwise, <c>false</c>.</value>
-        public bool DisableOnBattery => GetBool("disable-on-battery");
-
-        /// <summary>
         /// Gets a value indicating if missing dblock files are attempted created
         /// </summary>
         public bool RebuildMissingDblockFiles => GetBool("rebuild-missing-dblock-files");
@@ -1972,6 +2095,11 @@ namespace Duplicati.Library.Main
         /// Gets a value indicating if missing metadata is replaced with empty content on purge-broken-files
         /// </summary>
         public bool DisableReplaceMissingMetadata => GetBool("disable-replace-missing-metadata");
+
+        /// <summary>
+        /// Gets a value indicating if purge-broken-files also treats block volumes that fail the size or hash check as missing
+        /// </summary>
+        public bool PurgeDamagedVolumes => GetBool("purge-damaged-volumes");
 
         /// <summary>
         /// Gets a value indicating if the purge-broken-files command should skip calculating the size of the removed files
@@ -2205,6 +2333,17 @@ namespace Duplicati.Library.Main
         public bool RestoreLegacy => GetBool("restore-legacy");
 
         /// <summary>
+        /// Gets whether a restore without a local database builds its temporary database
+        /// with a recreate, instead of with only the blocks of the files being restored
+        /// </summary>
+        public bool DisableFastDirectRestore => GetBool("disable-fast-direct-restore");
+
+        /// <summary>
+        /// Gets whether a restore keeps its temporary tables in a file instead of in memory
+        /// </summary>
+        public bool RestoreTempTablesOnDisk => GetBool("restore-temp-tables-on-disk");
+
+        /// <summary>
         /// Gets the sampling mode used by the restore test operation
         /// </summary>
         public RestoreTestMode RestoreTestMode => GetEnum("restore-test-mode", RestoreTestMode.RandomFiles);
@@ -2431,7 +2570,7 @@ namespace Duplicati.Library.Main
         public bool SyncRecheck => GetBool("sync-recheck");
 
         /// <summary>
-        /// Deletes files on the remote that no longer exist locally.
+        /// Deletes files and folders on the remote that no longer exist locally.
         /// </summary>
         public bool SyncThenDelete => GetBool(SYNC_THEN_DELETE_OPTION);
 
@@ -2463,6 +2602,23 @@ namespace Duplicati.Library.Main
         /// The number of snapshot folders a snapshot sync keeps; zero keeps all of them.
         /// </summary>
         public int SyncKeepSnapshots => Math.Max(0, GetInt(SYNC_KEEP_SNAPSHOTS_OPTION, 0));
+
+        /// <summary>
+        /// The number of folder levels below a source that a sync descends: zero syncs
+        /// only the files directly in the source folder. <c>null</c> when there is no limit.
+        /// </summary>
+        public int? SyncMaxDepth
+        {
+            get
+            {
+                var value = GetString(SYNC_MAX_DEPTH_OPTION, null);
+                if (string.IsNullOrWhiteSpace(value))
+                    return null;
+                if (!int.TryParse(value, System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out var depth) || depth < 0)
+                    throw new UserInformationException($"The value \"{value}\" is not valid for --{SYNC_MAX_DEPTH_OPTION}; use zero or a positive number", "InvalidSyncMaxDepth");
+                return depth;
+            }
+        }
 
         /// <summary>
         /// Makes a snapshot sync copy unchanged files into each snapshot instead of hard

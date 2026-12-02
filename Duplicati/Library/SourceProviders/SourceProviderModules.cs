@@ -65,6 +65,8 @@ public static class SourceProviderModules
     /// Calculate list once and cache it
     /// </summary>
     private static readonly IReadOnlyList<ISourceProviderModule> SupportedSourceProviders = new ISourceProviderModule[] {
+        new SourceProvider.Builtin.PostgreSQL.PostgreSQLSourceProvider(),
+        new SourceProvider.DiskImage.SourceProvider(),
     }
     .Concat(ProprietarySourceProviderModules.Value)
     .WhereNotNull()

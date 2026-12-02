@@ -22,6 +22,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Net.Http;
 using System.Threading;
 using System.Threading.Tasks;
 using Duplicati.Library.Interface;
@@ -80,6 +81,10 @@ public class SendTelegramMessage : ReportHelper
     /// </summary>
     private const string OPTION_RESULT_FORMAT = "send-telegram-result-output-format";
     /// <summary>
+    /// Option used to pick the bundled template that renders the result
+    /// </summary>
+    private const string OPTION_RESULT_TEMPLATE = "send-telegram-result-template";
+    /// <summary>
     /// Option used to specify extra parameters
     /// </summary>
     private const string OPTION_EXTRA_PARAMETERS = "send-telegram-extra-parameters";
@@ -101,6 +106,11 @@ public class SendTelegramMessage : ReportHelper
     /// Telegram message maximum length.
     /// </summary>
     private const int TELEGRAM_MAX_LENGTH = 4096;
+
+    /// <summary>
+    /// Length of a chunk of a split message, leaving room for the "Part n/total:" line.
+    /// </summary>
+    private const int TELEGRAM_CHUNK_LENGTH = TELEGRAM_MAX_LENGTH - 20;
 
     #endregion
 
@@ -146,7 +156,7 @@ public class SendTelegramMessage : ReportHelper
     public override IList<ICommandLineArgument> SupportedCommands =>
     [
         new CommandLineArgument(OPTION_CHANNEL, CommandLineArgument.ArgumentType.String, Strings.SendTelegramMessage.SendTelegramChannelShort, Strings.SendTelegramMessage.SendTelegramChannelLong),
-        new CommandLineArgument(OPTION_MESSAGE, CommandLineArgument.ArgumentType.String, Strings.SendTelegramMessage.SendTelegramMessageShort, Strings.SendTelegramMessage.SendTelegramMessageLong, DEFAULT_BODY),
+        new CommandLineArgument(OPTION_MESSAGE, CommandLineArgument.ArgumentType.String, Strings.SendTelegramMessage.SendTelegramMessageShort, WithTemplateDescription(Strings.SendTelegramMessage.SendTelegramMessageLong), DEFAULT_BODY),
         new CommandLineArgument(OPTION_EXTRA_PARAMETERS, CommandLineArgument.ArgumentType.String, Strings.SendTelegramMessage.SendTelegramExtraParametersShort, Strings.SendTelegramMessage.SendTelegramExtraParametersLong),
         new CommandLineArgument(OPTION_BOTID, CommandLineArgument.ArgumentType.String, Strings.SendTelegramMessage.SendTelegramBotIdShort, Strings.SendTelegramMessage.SendTelegramBotIdLong),
         new CommandLineArgument(OPTION_APIKEY, CommandLineArgument.ArgumentType.String, Strings.SendTelegramMessage.SendTelegramApiKeyShort, Strings.SendTelegramMessage.SendTelegramApiKeyLong),
@@ -157,6 +167,7 @@ public class SendTelegramMessage : ReportHelper
         new CommandLineArgument(OPTION_LOG_FILTER, CommandLineArgument.ArgumentType.String, Strings.ReportHelper.OptionLogfilterShort, Strings.ReportHelper.OptionLogfilterLong),
         new CommandLineArgument(OPTION_MAX_LOG_LINES, CommandLineArgument.ArgumentType.Integer, Strings.ReportHelper.OptionmaxloglinesShort, Strings.ReportHelper.OptionmaxloglinesLong, DEFAULT_LOGLINES.ToString()),
         new CommandLineArgument(OPTION_RESULT_FORMAT, CommandLineArgument.ArgumentType.Enumeration, Strings.ReportHelper.ResultFormatShort, Strings.ReportHelper.ResultFormatLong(Enum.GetNames(typeof(ResultExportFormat))), DEFAULT_EXPORT_FORMAT.ToString(), null, Enum.GetNames(typeof(ResultExportFormat))),
+        ResultTemplateArgument,
         new CommandLineArgument(OPTION_TOPICID, CommandLineArgument.ArgumentType.String, Strings.SendTelegramMessage.SendTelegramTopicShort, Strings.SendTelegramMessage.SendTelegramTopicLong),
     ];
 
@@ -169,6 +180,7 @@ public class SendTelegramMessage : ReportHelper
     protected override string LogFilterOptionName => OPTION_LOG_FILTER;
     protected override string LogLinesOptionName => OPTION_MAX_LOG_LINES;
     protected override string ResultFormatOptionName => OPTION_RESULT_FORMAT;
+    protected override string ResultTemplateOptionName => OPTION_RESULT_TEMPLATE;
     protected override string ExtraDataOptionName => OPTION_EXTRA_PARAMETERS;
 
     /// <summary>
@@ -231,13 +243,7 @@ public class SendTelegramMessage : ReportHelper
             body = string.Join(Environment.NewLine, subject, body);
 
             // Split message into chunks if needed
-            var messages = body.Length <= TELEGRAM_MAX_LENGTH
-                ? [body]
-                : Enumerable.Range(0, (body.Length + TELEGRAM_MAX_LENGTH - 1) / TELEGRAM_MAX_LENGTH)
-                    .Select(i => body.Substring(
-                        i * TELEGRAM_MAX_LENGTH,
-                        Math.Min(TELEGRAM_MAX_LENGTH, body.Length - i * TELEGRAM_MAX_LENGTH)))
-                    .ToArray();
+            var messages = SplitMessage(body);
 
             // Send all chunks sequentially
             for (var i = 0; i < messages.Length; i++)
@@ -248,6 +254,32 @@ public class SendTelegramMessage : ReportHelper
             Logging.Log.WriteWarningMessage(LOGTAG, "telegramSendError", e,
                 "Failed to process message for telegram: {0}", e.Message);
         }
+    }
+
+    /// <summary>
+    /// Splits a message that is too long for one Telegram message into parts that leave room
+    /// for the "Part n/total:" line. A part never ends between the two halves of a surrogate pair,
+    /// which would turn the character into two replacement characters when it is sent.
+    /// </summary>
+    /// <param name="body">The message</param>
+    /// <returns>The parts, or the message itself when it fits</returns>
+    private static string[] SplitMessage(string body)
+    {
+        if (body.Length <= TELEGRAM_MAX_LENGTH)
+            return [body];
+
+        var parts = new List<string>();
+        for (var start = 0; start < body.Length;)
+        {
+            var length = Math.Min(TELEGRAM_CHUNK_LENGTH, body.Length - start);
+            if (start + length < body.Length && char.IsHighSurrogate(body[start + length - 1]))
+                length--;
+
+            parts.Add(body.Substring(start, length));
+            start += length;
+        }
+
+        return parts.ToArray();
     }
 
     /// <summary>
@@ -265,27 +297,26 @@ public class SendTelegramMessage : ReportHelper
             if (string.IsNullOrWhiteSpace(m_apikey))
                 throw new Exception("Telegram API Key is required and not set");
 
-            var p = new
-            {
-                chat_id = Uri.EscapeDataString(m_channelId),
-                message_thread_id = string.IsNullOrWhiteSpace(m_topicId) ? null : Uri.EscapeDataString(m_topicId),
-                text = Uri.EscapeDataString(totalParts > 1
-                    ? $"Part {partNumber}/{totalParts}:\n{message}"
-                    : message),
-                botId = Uri.EscapeDataString(m_botid),
-                apiKey = Uri.EscapeDataString(m_apikey)
-            };
+            var url = $"https://api.telegram.org/bot{Uri.EscapeDataString(m_botid)}:{Uri.EscapeDataString(m_apikey)}/sendMessage";
 
-            var baseUrl = $"https://api.telegram.org/bot{p.botId}:{p.apiKey}/sendMessage";
-            var url = $"{baseUrl}?chat_id={p.chat_id}&text={p.text}" +
-                      $"{(!string.IsNullOrWhiteSpace(m_topicId) ? $"&message_thread_id={m_topicId}" : string.Empty)}";
+            // The message goes in the body, as the Bot API allows, so the length of the URL does not grow with the report
+            var fields = new List<KeyValuePair<string, string>>
+            {
+                new("chat_id", m_channelId),
+                new("text", totalParts > 1
+                    ? $"Part {partNumber}/{totalParts}:\n{message}"
+                    : message)
+            };
+            if (!string.IsNullOrWhiteSpace(m_topicId))
+                fields.Add(new("message_thread_id", m_topicId));
 
             using var timeoutToken = new CancellationTokenSource();
             timeoutToken.CancelAfter(REQUEST_TIMEOUT);
 
             using var client = HttpClientHelper.CreateClient();
             client.Timeout = Timeout.InfiniteTimeSpan;
-            var response = await client.GetAsync(url, timeoutToken.Token).ConfigureAwait(false);
+            using var content = new FormUrlEncodedContent(fields);
+            var response = await client.PostAsync(url, content, timeoutToken.Token).ConfigureAwait(false);
             var responseContent = await response.Content.ReadAsStringAsync(timeoutToken.Token).ConfigureAwait(false);
 
             if (!responseContent.Contains("\"ok\":true"))

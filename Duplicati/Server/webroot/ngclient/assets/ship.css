@@ -2,7 +2,7 @@
   
 @font-face {
   font-family: 'sh-bold';
-  src: url('./sh-bold.woff2') format('woff2');
+  src: url('./sh-bold.woff2?v=2a771365') format('woff2');
   font-weight: normal;
   font-style: normal;
   font-display: block;
@@ -10,7 +10,7 @@
 
 @font-face {
   font-family: 'sh-thin';
-  src: url('./sh-thin.woff2') format('woff2');
+  src: url('./sh-thin.woff2?v=2a771365') format('woff2');
   font-weight: normal;
   font-style: normal;
   font-display: block;
@@ -18,7 +18,7 @@
 
 @font-face {
   font-family: 'sh-light';
-  src: url('./sh-light.woff2') format('woff2');
+  src: url('./sh-light.woff2?v=2a771365') format('woff2');
   font-weight: normal;
   font-style: normal;
   font-display: block;
@@ -26,7 +26,7 @@
 
 @font-face {
   font-family: 'sh-fill';
-  src: url('./sh-fill.woff2') format('woff2');
+  src: url('./sh-fill.woff2?v=2a771365') format('woff2');
   font-weight: normal;
   font-style: normal;
   font-display: block;
@@ -34,7 +34,7 @@
 
 @font-face {
   font-family: 'sh';
-  src: url('./sh.woff2') format('woff2');
+  src: url('./sh.woff2?v=2a771365') format('woff2');
   font-weight: normal;
   font-style: normal;
   font-display: block;
@@ -42,7 +42,7 @@
 
 @font-face {
   font-family: 'sh-duotone';
-  src: url('./sh-duotone.woff2') format('woff2');
+  src: url('./sh-duotone.woff2?v=2a771365') format('woff2');
   font-weight: normal;
   font-style: normal;
   font-display: block;

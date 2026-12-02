@@ -1,0 +1,1 @@
+import{t as I}from"./chunk-lZjt3-O4.js";import"./main-VYM6R2DR.js";export{I as ShipChip};

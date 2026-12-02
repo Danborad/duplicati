@@ -1,0 +1,1 @@
+function l(o,t,c=/* @__PURE__ */ new Date){let e=c.toISOString().replace(/\.\d+Z$/,``).replace(/:/g,`-`);return`duplicati-${o}${t?`-backup-${t}`:``}-${e}.json`}function r(o,t){let c=new Blob([JSON.stringify(o,null,2)],{type:`application/json`}),e=URL.createObjectURL(c),n=document.createElement(`a`);n.href=e,n.download=t,n.click(),URL.revokeObjectURL(e)}export{r as n,l as t};

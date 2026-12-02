@@ -20,8 +20,10 @@
 // DEALINGS IN THE SOFTWARE.
 
 using System.Net;
+using System.Net.Security;
 using System.Runtime.CompilerServices;
 using System.Security.Authentication;
+using System.Security.Cryptography.X509Certificates;
 using Duplicati.Library.Common.IO;
 using Duplicati.Library.Interface;
 using Duplicati.Library.Logging;
@@ -423,6 +425,7 @@ namespace Duplicati.Library.Backend
                 SslProtocols = sslProtocols,
                 LogToConsole = _logToConsole,
                 ValidateAnyCertificate = _sslOptions.AcceptAllCertificates,
+                ValidateCertificateRevocation = !_sslOptions.AcceptAllCertificates && !_sslOptions.IgnoreRevocationFailure,
                 Noop = true
             };
 
@@ -438,10 +441,12 @@ namespace Duplicati.Library.Backend
         public async IAsyncEnumerable<IFileEntry> ListAsync([EnumeratorCancellation] CancellationToken cancelToken)
         {
             FtpListItem[] items;
+            AsyncFtpClient? client = null;
+            var remotePath = string.Empty;
             try
             {
-                var client = await CreateClient(cancelToken).ConfigureAwait(false);
-                var remotePath = PreparePathForClient(null);
+                client = await CreateClient(cancelToken).ConfigureAwait(false);
+                remotePath = PreparePathForClient(null);
 
                 try
                 {
@@ -477,6 +482,8 @@ namespace Duplicati.Library.Backend
             catch (Exception e)
             {
                 TranslateException(null, e);
+                if (client != null && await IsFolderMissingAsync(client, remotePath, e, cancelToken).ConfigureAwait(false))
+                    throw new FolderMissingException(Strings.MissingFolderError(_url.AbsolutePath, e.Message), e);
                 throw;
             }
 
@@ -806,6 +813,7 @@ namespace Duplicati.Library.Backend
         /// of data connection not resumed". .NET does not resume a TLS 1.3 session there, and with several
         /// connections to the same server it may resume the session of another one, so Bouncy Castle, which
         /// resumes the session of its own control connection, is used when the TLS implementation is left on auto.
+        /// The same is done when a TLS 1.3 upload is aborted with 426, see <see cref="IsRefusalBouncyCastleAvoids"/>.
         /// </summary>
         /// <param name="cancellationToken">The cancellation token</param>
         /// <returns><c>true</c> if the operation can be tried again with Bouncy Castle</returns>
@@ -830,9 +838,22 @@ namespace Duplicati.Library.Backend
                 }
             }
 
-            return reply.Code == "522"
-                || (reply.Code == "425" && reply.Message.Contains("resum", StringComparison.OrdinalIgnoreCase));
+            return IsRefusalBouncyCastleAvoids(reply.Code, reply.Message, client.SslProtocol);
         }
+
+        /// <summary>
+        /// Checks if a reply is a refusal that the Bouncy Castle TLS implementation avoids. Besides the refused
+        /// session resumption, vsftpd answers 426 "Failure reading network stream" when a TLS 1.3 data connection
+        /// made with the system TLS is reset after the upload, although the client sent its close_notify.
+        /// </summary>
+        /// <param name="code">The reply code</param>
+        /// <param name="message">The reply message</param>
+        /// <param name="sslProtocol">The TLS version of the control connection</param>
+        /// <returns><c>true</c> if the operation can be tried again with Bouncy Castle</returns>
+        internal static bool IsRefusalBouncyCastleAvoids(string code, string message, SslProtocols sslProtocol)
+            => code == "522"
+                || (code == "425" && message.Contains("resum", StringComparison.OrdinalIgnoreCase))
+                || (code == "426" && sslProtocol == SslProtocols.Tls13);
 
         /// <summary>
         /// Closes the client and makes the next client use Bouncy Castle for TLS
@@ -855,17 +876,50 @@ namespace Duplicati.Library.Backend
         }
 
         /// <summary>
+        /// Gets the policy errors for a certificate validation event.
+        /// A custom TLS stream, such as Bouncy Castle, reports its errors as a message, which FluentFTP
+        /// turns into a name mismatch whatever the error was, so the errors are found from the chain
+        /// and the host name instead.
+        /// </summary>
+        /// <param name="e">The event arguments.</param>
+        /// <returns>The policy errors.</returns>
+        private SslPolicyErrors GetPolicyErrors(FtpSslValidationEventArgs e)
+        {
+            if (string.IsNullOrEmpty(e.PolicyErrorMessage))
+                return e.PolicyErrors;
+
+            // Without a chain error, the host name is the only other thing the stream checks
+            if (e.Chain == null || e.Chain.ChainStatus.All(x => x.Status == X509ChainStatusFlags.NoError))
+                return SslPolicyErrors.RemoteCertificateNameMismatch;
+
+            var errors = SslPolicyErrors.RemoteCertificateChainErrors;
+            if (e.Certificate is X509Certificate2 certificate && !ServerCertificateValidation.MatchesHost(certificate, _url.Host))
+                errors |= SslPolicyErrors.RemoteCertificateNameMismatch;
+
+            return errors;
+        }
+
+        /// <summary>
         /// Handle the certificate validation event.
         /// </summary>
         /// <param name="control">The FTP client.</param>
         /// <param name="e">The event arguments.</param>
-        private void HandleValidateCertificate(BaseFtpClient control, FtpSslValidationEventArgs e)
+        internal void HandleValidateCertificate(BaseFtpClient control, FtpSslValidationEventArgs e)
         {
+            // Without a certificate option, accept what the TLS stack accepted, which includes the revocation check.
+            // A rejected certificate still goes to the validator, which reports it.
+            var policyErrors = GetPolicyErrors(e);
+            if (policyErrors == SslPolicyErrors.None && !_sslOptions.AcceptAllCertificates && _sslOptions.AcceptSpecificCertificateHashes.Length == 0 && !_sslOptions.IgnoreRevocationFailure)
+            {
+                e.Accept = true;
+                return;
+            }
+
             // Delegate to the cached shared validator which handles accept-all, specific hashes
             // and the ignore-revocation-failure option consistently across backends.
             try
             {
-                e.Accept = _sslValidator.ValidateServerCertificate(control, e.Certificate, e.Chain, e.PolicyErrors);
+                e.Accept = _sslValidator.ValidateServerCertificate(control, e.Certificate, e.Chain, policyErrors);
             }
             catch (SslCertificateValidator.InvalidCertificateException)
             {
@@ -934,6 +988,37 @@ namespace Duplicati.Library.Backend
 
             if (ex is SslCertificateValidator.InvalidCertificateException)
                 throw ex;
+        }
+
+        /// <summary>
+        /// Checks whether a listing failed because the folder does not exist. Some servers do not answer
+        /// 550 or 450 for a missing folder, for example pyftpdlib answers 501 to MLSD, so the folder is
+        /// looked up with CWD when the server refused the listing with another code.
+        /// </summary>
+        /// <param name="client">The client that tried the listing.</param>
+        /// <param name="remotePath">The listed path, empty when the client lists its working directory.</param>
+        /// <param name="ex">The exception the listing failed with.</param>
+        /// <param name="cancellationToken">The cancellation token.</param>
+        /// <returns><c>true</c> if the folder does not exist.</returns>
+        private async Task<bool> IsFolderMissingAsync(AsyncFtpClient client, string remotePath, Exception ex, CancellationToken cancellationToken)
+        {
+            if (ex.InnerException is FtpCommandException)
+                ex = ex.InnerException;
+
+            // An empty path is the working directory, which the client has already changed into
+            if (ex is not FtpCommandException || string.IsNullOrWhiteSpace(remotePath) || !client.IsConnected)
+                return false;
+
+            try
+            {
+                return !await Utility.Utility.WithTimeout(_timeouts.ShortTimeout, cancellationToken, ct =>
+                    client.DirectoryExists(remotePath, ct)
+                ).ConfigureAwait(false);
+            }
+            catch (Exception probeEx) when (probeEx is not OperationCanceledException)
+            {
+                return false;
+            }
         }
 
         public async Task RenameAsync(string oldname, string newname, CancellationToken cancellationToken)

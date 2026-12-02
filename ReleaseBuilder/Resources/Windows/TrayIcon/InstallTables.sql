@@ -70,8 +70,10 @@ INSERT INTO `InstallExecuteSequence` (`Action`, `Condition`, `Sequence`) VALUES 
 -- WiX toolchain emits this table natively from the WXS <ServiceConfig> element.
 --
 --   Name        - the service name (matches ServiceInstall/@Name in the WXS).
---   Event       - 3 = msidbServiceConfigEventInstall (1) | ...Reinstall (2).
---                 The uninstall bit (4) is not set.
+--   Event       - 5 = msidbServiceConfigEventInstall (1) | ...Reinstall (4).
+--                 The uninstall bit (msidbServiceConfigEventUninstall, 2) is
+--                 not set. This is what WiX writes for OnInstall="yes"
+--                 OnReinstall="yes".
 --   ConfigType  - 3 = SERVICE_CONFIG_DELAYED_AUTO_START_INFO.
 --   Argument    - '1' enables delayed auto-start (only affects auto services).
 --   Component_  - keyed to DuplicatiWindowsServiceComponent, which is only
@@ -84,12 +86,13 @@ INSERT INTO `InstallExecuteSequence` (`Action`, `Condition`, `Sequence`) VALUES 
 -- scheduled below.
 -- ---------------------------------------------------------------------------
 CREATE TABLE `MsiServiceConfig` (`MsiServiceConfig` CHAR(72) NOT NULL, `Name` CHAR(255) NOT NULL, `Event` INT NOT NULL, `ConfigType` INT NOT NULL, `Argument` CHAR(255), `Component_` CHAR(72) NOT NULL PRIMARY KEY `MsiServiceConfig`)
-INSERT INTO `MsiServiceConfig` (`MsiServiceConfig`, `Name`, `Event`, `ConfigType`, `Argument`, `Component_`) VALUES ('DelayStartSvc', 'Duplicati', 3, 3, '1', 'DuplicatiWindowsServiceComponent')
+INSERT INTO `MsiServiceConfig` (`MsiServiceConfig`, `Name`, `Event`, `ConfigType`, `Argument`, `Component_`) VALUES ('DelayStartSvc', 'Duplicati', 5, 3, '1', 'DuplicatiWindowsServiceComponent')
 
 -- ---------------------------------------------------------------------------
--- Service recovery: restart the service 60 seconds after a failure, at most
--- twice a day, then leave it stopped. WiX has the <ServiceConfigFailureActions>
--- element for this; wixl 0.106 does not.
+-- Service recovery: the SetServiceRecovery custom action in the WXS sets the
+-- recovery actions with sc.exe. They are not authored in the
+-- MsiServiceConfigFailureActions table, because Windows Installer fails to apply
+-- a restart action from it (Error 1939) and rolls the install back (#7987).
 --
 -- The service reports the exit code 1067 when the server ends on its own
 -- with an error (for example when it crashes while starting), and does not
@@ -99,15 +102,9 @@ INSERT INTO `MsiServiceConfig` (`MsiServiceConfig`, `Name`, `Event`, `ConfigType
 -- stop, and the exit the server makes for an update, report exit code 0.
 --
 --   Event        - 5 = msidbServiceConfigEventInstall (1) | ...Reinstall (4).
---   ResetPeriod  - 86400 seconds: the failure count is reset after a day
---                  without failures.
---   Actions      - SC_ACTION_RESTART (1), SC_ACTION_RESTART, SC_ACTION_NONE (0).
---   DelayActions - the delays in milliseconds, one per action.
--- Both rows are processed by MsiConfigureServices, scheduled below.
+-- The row is processed by MsiConfigureServices, scheduled below.
 -- ---------------------------------------------------------------------------
 INSERT INTO `MsiServiceConfig` (`MsiServiceConfig`, `Name`, `Event`, `ConfigType`, `Argument`, `Component_`) VALUES ('FailureActionsFlagSvc', 'Duplicati', 5, 4, '1', 'DuplicatiWindowsServiceComponent')
-CREATE TABLE `MsiServiceConfigFailureActions` (`MsiServiceConfigFailureActions` CHAR(72) NOT NULL, `Name` CHAR(255) NOT NULL, `Event` INT NOT NULL, `ResetPeriod` LONG, `RebootMessage` CHAR(255), `Command` CHAR(255), `Actions` CHAR(255), `DelayActions` CHAR(255), `Component_` CHAR(72) NOT NULL PRIMARY KEY `MsiServiceConfigFailureActions`)
-INSERT INTO `MsiServiceConfigFailureActions` (`MsiServiceConfigFailureActions`, `Name`, `Event`, `ResetPeriod`, `Actions`, `DelayActions`, `Component_`) VALUES ('RestartSvcOnFailure', 'Duplicati', 5, 86400, '1[~]1[~]0', '60000[~]60000[~]0', 'DuplicatiWindowsServiceComponent')
 
 -- ---------------------------------------------------------------------------
 -- InstallExecuteSequence: schedule the standard MsiConfigureServices action so
@@ -115,13 +112,15 @@ INSERT INTO `MsiServiceConfigFailureActions` (`MsiServiceConfigFailureActions`, 
 -- because the table is empty at wixl build time. 5850 is just after the
 -- standard InstallServices (5800), so the service exists when it is configured.
 --
--- Condition 'NOT REMOVE~="ALL"': despite Event=3 (install/reinstall only),
--- Windows Installer still emits a ServiceConfigure op for the component's
+-- Condition 'NOT REMOVE~="ALL"': with the uninstall bit set (Event 7, and
+-- also 3, which was meant as install/reinstall but is install/uninstall),
+-- Windows Installer emits a ServiceConfigure op for the component's
 -- uninstall transition. Because MsiConfigureServices (5850) runs AFTER
 -- DeleteServices (5680) removes the service, that op fails with Error
 -- 1060/1939 ("handle to the service could [not] be obtained") and aborts the
 -- uninstall with 1603. Gating the action off REMOVE="ALL" skips it entirely on
 -- uninstall (and on the major-upgrade removal of the old product), while still
--- running it on install/reinstall of the new product.
+-- running it on install/reinstall of the new product. Event 5 no longer asks
+-- for the uninstall op; the condition is kept as a guard.
 -- ---------------------------------------------------------------------------
 INSERT INTO `InstallExecuteSequence` (`Action`, `Condition`, `Sequence`) VALUES ('MsiConfigureServices', 'NOT REMOVE~="ALL"', 5850)

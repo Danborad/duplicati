@@ -18,6 +18,7 @@
 // LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING 
 // FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER 
 // DEALINGS IN THE SOFTWARE.
+using Duplicati.Library.RestAPI;
 using Duplicati.Server;
 using Duplicati.WebserverCore.Abstractions;
 using Duplicati.WebserverCore.Dto;
@@ -35,8 +36,10 @@ public class TaskQueueService(IQueueRunnerService queueRunnerService) : ITaskQue
     /// <inheritdoc/>
     public GetTaskStateDto GetTaskInfo(long taskid)
     {
-        var task = queueRunnerService.GetCurrentTask();
+        // A task moves from the queue to running, so the queue is read first. In the other order
+        // a task that starts between the two reads is in neither, and would be reported as unknown.
         var tasks = queueRunnerService.GetCurrentTasks();
+        var task = queueRunnerService.GetCurrentTask();
 
         if (task != null && task.TaskID == taskid)
         {
@@ -57,25 +60,27 @@ public class TaskQueueService(IQueueRunnerService queueRunnerService) : ITaskQue
                 TaskStarted: task.TaskStarted,
                 TaskFinished: task.TaskFinished,
                 ErrorMessage: finished.Exception?.Message ?? finished.ErrorMessage,
-                Exception: finished.Exception?.ToString()
+                Exception: finished.Exception?.ToString(),
+                FailedDestinations: (finished.Exception as RemoteDestinationDeleteException)?.FailedDestinations
             );
         }
 
-        if (tasks.FirstOrDefault(x => x.TaskID == taskid) == null)
-        {
-            var res = queueRunnerService.GetCachedTaskResults(taskid);
-            if (res == null)
-                throw new NotFoundException("No such task found");
-
+        // The list of waiting tasks was read first, so a task in it can have run to the end since.
+        // A task with a result has finished, whatever the list says.
+        var res = queueRunnerService.GetCachedTaskResults(taskid);
+        if (res != null)
             return new GetTaskStateDto(
                 Status: res.Exception == null ? "Completed" : "Failed",
                 ID: taskid,
-                TaskStarted: res?.TaskStarted,
-                TaskFinished: res?.TaskFinished,
-                ErrorMessage: res?.Exception?.Message ?? res?.ErrorMessage,
-                Exception: res?.Exception?.ToString()
+                TaskStarted: res.TaskStarted,
+                TaskFinished: res.TaskFinished,
+                ErrorMessage: res.Exception?.Message ?? res.ErrorMessage,
+                Exception: res.Exception?.ToString(),
+                FailedDestinations: (res.Exception as RemoteDestinationDeleteException)?.FailedDestinations
             );
-        }
+
+        if (tasks.FirstOrDefault(x => x.TaskID == taskid) == null)
+            throw new NotFoundException("No such task found");
 
         return new GetTaskStateDto("Waiting", taskid, null, null);
     }
@@ -107,7 +112,8 @@ public class TaskQueueService(IQueueRunnerService queueRunnerService) : ITaskQue
                 TaskStarted: x.TaskStarted,
                 TaskFinished: finished ? x.TaskFinished : null,
                 ErrorMessage: res?.Exception?.Message ?? res?.ErrorMessage,
-                Exception: res?.Exception?.ToString()
+                Exception: res?.Exception?.ToString(),
+                FailedDestinations: (res?.Exception as RemoteDestinationDeleteException)?.FailedDestinations
             );
         });
     }
@@ -138,6 +144,24 @@ public class TaskQueueService(IQueueRunnerService queueRunnerService) : ITaskQue
     /// <inheritdoc/>
     public Task AbortTaskAsync(long taskid)
         => StopOrAbortTaskAsync(taskid, true);
+
+    /// <inheritdoc/>
+    public async Task StopAllTasksAsync(bool abort)
+    {
+        // The waiting tasks go first, so none of them starts when the running one stops
+        await queueRunnerService.RemoveWaitingTasksAsync().ConfigureAwait(false);
+
+        var task = queueRunnerService.GetCurrentTask();
+        if (task == null)
+            return;
+
+        queueRunnerService.CancelCurrentTaskLockWait(task.TaskID);
+
+        if (abort)
+            await task.AbortAsync().ConfigureAwait(false);
+        else
+            await task.StopAsync().ConfigureAwait(false);
+    }
 
     /// <summary>
     /// Stops or aborts a task based on the provided task ID.

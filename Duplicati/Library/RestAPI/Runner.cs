@@ -95,6 +95,11 @@ namespace Duplicati.Server
             public bool CaseSensitiveSearch { get; internal set; } = false;
             public bool SearchMetadata { get; internal set; } = false;
 
+            /// <summary>
+            /// Whether a restore goes to a temporary folder, to be downloaded by the browser
+            /// </summary>
+            internal bool RestoreForDownload { get; set; }
+
             public DateTime? TaskStarted { get; set; }
             public DateTime? TaskFinished { get; set; }
 
@@ -282,11 +287,10 @@ namespace Duplicati.Server
             if (Utility.ParseBoolOption(options, "no-encryption"))
                 return false;
 
-            // But since we explicitly set the encryption module, we also check that this is set
-            if (string.IsNullOrWhiteSpace(options.GetValueOrDefault("encryption-module")))
-                return false;
+            // An empty encryption-module is not checked: the backup then uses the default module (aes),
+            // as a backup created through the API or an older client can have only the passphrase
 
-            // Also, we need a passphrase
+            // But we need a passphrase
             if (string.IsNullOrWhiteSpace(options.GetValueOrDefault("passphrase")))
                 return false;
 
@@ -377,11 +381,13 @@ namespace Duplicati.Server
             };
         }
 
-        public static IRunnerData CreateListTask(IBackup backup, string[]? filters, bool onlyPrefix, bool allVersions, bool folderContents, DateTime time)
+        public static IRunnerData CreateListTask(IBackup backup, string[]? filters, bool onlyPrefix, bool allVersions, bool folderContents, DateTime time, bool missingFromSource = false)
         {
             var dict = new Dictionary<string, string?>();
             if (onlyPrefix)
                 dict["list-prefix-only"] = "true";
+            if (missingFromSource)
+                dict["list-missing-from-source"] = "true";
             // Always set, so an all-versions option of the backup or the server does not turn
             // the list of one version into a list of every version
             dict["all-versions"] = allVersions ? "true" : "false";
@@ -555,7 +561,8 @@ namespace Duplicati.Server
         public static IRunnerData CreateRestoreTask(IBackup backup, string[]? filters,
                                                     DateTime time, string? restoreTarget, bool? overwrite, bool? restore_permissions,
                                                     bool? skip_metadata, string? passphrase,
-                                                    IReadOnlyDictionary<string, string?>? options)
+                                                    IReadOnlyDictionary<string, string?>? options,
+                                                    bool download = false)
         {
             var dict = new Dictionary<string, string?>();
 
@@ -579,16 +586,21 @@ namespace Duplicati.Server
                 dict["restore-permissions"] = restore_permissions.Value ? bool.TrueString : bool.FalseString;
             if (skip_metadata.HasValue)
                 dict["skip-metadata"] = skip_metadata.Value ? bool.TrueString : bool.FalseString;
-            if (!string.IsNullOrWhiteSpace(restoreTarget))
+            // A restore for download goes to a temporary folder, which the runner sets when the task runs
+            if (download)
+                dict.Remove("restore-path");
+            else if (!string.IsNullOrWhiteSpace(restoreTarget))
                 dict["restore-path"] = SpecialFolders.ExpandEnvironmentVariables(restoreTarget);
             if (!(passphrase is null))
                 dict["passphrase"] = passphrase;
 
-            return CreateTask(
+            var task = CreateTask(
                 DuplicatiOperation.Restore,
                 backup,
                 dict,
                 filters);
+            ((RunnerData)task).RestoreForDownload = download;
+            return task;
         }
 
         public static IRunnerData CreateRestoreControlFilesTask(IBackup backup, string restorePath, string[] files)
@@ -865,6 +877,11 @@ namespace Duplicati.Server
                 foreach (var k in data.ExtraOptions)
                     options[k.Key] = k.Value;
 
+            // The server-only options are not accepted by the command line
+            options.Remove(FILE_WATCHER_OPTION);
+            options.Remove(STORE_TASK_CONFIG_OPTION);
+            Scheduler.RemoveSchedulerOptions(options);
+
             var cf = databaseConnection.Filters;
             var bf = backup.Filters;
 
@@ -917,6 +934,11 @@ namespace Duplicati.Server
                 foreach (var k in data.ExtraOptions)
                     options[k.Key] = k.Value;
 
+            // The server-only options are not accepted by the command line
+            options.Remove(FILE_WATCHER_OPTION);
+            options.Remove(STORE_TASK_CONFIG_OPTION);
+            Scheduler.RemoveSchedulerOptions(options);
+
             var cf = databaseConnection.Filters;
             var bf = backup.Filters;
 
@@ -949,14 +971,55 @@ namespace Duplicati.Server
         public static Task<IBasicResults?> RunAsync(Connection databaseConnection, EventPollNotify eventPollNotify, INotificationUpdateService notificationUpdateService, IProgressStateProviderService progressStateProviderService, IApplicationSettings applicationSettings, IChangeTrackingService? changeTracking, IQueuedTask data, bool fromQueue)
         {
             if (data is IRunnerData runnerData)
-                return RunInternalAsync(databaseConnection, eventPollNotify, notificationUpdateService, progressStateProviderService, applicationSettings, changeTracking, runnerData, fromQueue);
+                return RunAndReleaseMemoryAsync(databaseConnection, eventPollNotify, notificationUpdateService, progressStateProviderService, applicationSettings, changeTracking, runnerData, fromQueue);
 
             throw new ArgumentException("Invalid task type", nameof(data));
         }
 
+        /// <summary>
+        /// Checks if an operation can leave a lot of memory behind when it finishes
+        /// </summary>
+        /// <param name="operation">The operation</param>
+        /// <returns><c>true</c> if the memory should be released afterwards</returns>
+        internal static bool ReleasesMemoryAfterwards(DuplicatiOperation operation)
+            => operation switch
+            {
+                DuplicatiOperation.BackupOrSync
+                    or DuplicatiOperation.Restore
+                    or DuplicatiOperation.Repair
+                    or DuplicatiOperation.RepairUpdate
+                    or DuplicatiOperation.Verify
+                    or DuplicatiOperation.Compact
+                    or DuplicatiOperation.Vacuum
+                    or DuplicatiOperation.RestoreTest
+                    or DuplicatiOperation.Remove
+                    or DuplicatiOperation.DeleteVersions
+                    or DuplicatiOperation.PurgeFiles
+                    or DuplicatiOperation.PurgeBrokenFiles
+                    or DuplicatiOperation.ListBrokenFiles
+                    or DuplicatiOperation.CreateReport => true,
+                _ => false
+            };
+
+        private static async Task<IBasicResults?> RunAndReleaseMemoryAsync(Connection databaseConnection, EventPollNotify eventPollNotify, INotificationUpdateService notificationUpdateService, IProgressStateProviderService progressStateProviderService, IApplicationSettings applicationSettings, IChangeTrackingService? changeTracking, IRunnerData data, bool fromQueue)
+        {
+            try
+            {
+                return await RunInternalAsync(databaseConnection, eventPollNotify, notificationUpdateService, progressStateProviderService, applicationSettings, changeTracking, data, fromQueue).ConfigureAwait(false);
+            }
+            finally
+            {
+                // The garbage collector does not run while the server is idle, and the C library on
+                // Linux keeps the native memory it freed, so the memory of a large operation stays
+                // in use until the next one runs. The operation's own frame is gone at this point.
+                if (ReleasesMemoryAfterwards(data.Operation))
+                    Library.Utility.MemoryReleaser.ReleaseUnusedMemory();
+            }
+        }
+
         private static async Task<IBasicResults?> RunInternalAsync(Connection databaseConnection, EventPollNotify eventPollNotify, INotificationUpdateService notificationUpdateService, IProgressStateProviderService progressStateProviderService, IApplicationSettings applicationSettings, IChangeTrackingService? changeTracking, IRunnerData data, bool fromQueue)
         {
-            data.TaskStarted = DateTime.Now;
+            data.TaskStarted = DateTime.UtcNow;
             if (data is CustomRunnerTask task)
             {
                 try
@@ -967,7 +1030,7 @@ namespace Duplicati.Server
                     eventPollNotify.SignalProgressUpdate(sink.Copy);
 
                     // Attach a log scope that tags all messages to relay the TaskID and BackupID
-                    using var _ = Library.Logging.Log.StartScope(log =>
+                    using var _ = Library.Logging.Log.StartDecoratingScope(log =>
                     {
                         log[ILogWriteHandler.LiveLogEntry.LOG_EXTRA_TASKID] = data.TaskID.ToString();
                     });
@@ -994,7 +1057,7 @@ namespace Duplicati.Server
                 finally
                 {
                     eventPollNotify.SignalProgressUpdate(null);
-                    data.TaskFinished = DateTime.Now;
+                    data.TaskFinished = DateTime.UtcNow;
                 }
 
                 return null;
@@ -1006,6 +1069,7 @@ namespace Duplicati.Server
 
             backup.Metadata ??= new Dictionary<string, string>();
             TempFolder? tempfolder = null;
+            TempFolder? downloadFolder = null;
 
             try
             {
@@ -1037,6 +1101,11 @@ namespace Duplicati.Server
                     foreach (var k in data.ExtraOptions)
                         options[k.Key] = k.Value;
 
+                // Scripts get the sources of the job in every operation, also in a restore where the
+                // local path holds the paths being restored. Set here, not in ApplyOptions, as that
+                // also builds the exported command line, which may not carry an internal option.
+                options[Library.Main.Options.BACKUP_SOURCES_OPTION] = string.Join(System.IO.Path.PathSeparator, GetExpandedSources(backup));
+
                 // The file watcher is a server concern; the engine must not see the option. It is
                 // opt-in per backup, so a server-wide default or an option for one run does not count
                 var useFileWatcher = IsFileWatcherEnabled(backup);
@@ -1051,17 +1120,28 @@ namespace Duplicati.Server
                     tempfolder = StoreTaskConfigAndGetTempFolder(databaseConnection, data, options);
 
                 // Always remove this option as it is a server-only option
-                options.Remove("store-task-config");
+                options.Remove(STORE_TASK_CONFIG_OPTION);
+
+                // A restore for download goes to a folder of its own, packed for the browser when the restore is done
+                if (data is RunnerData { RestoreForDownload: true } && data.Operation == DuplicatiOperation.Restore)
+                {
+                    downloadFolder = new TempFolder();
+                    options["restore-path"] = downloadFolder;
+                }
+
+                // The scheduler options are a server concern; the engine must not see them
+                Scheduler.RemoveSchedulerOptions(options);
 
                 var useOutOfProcess = databaseConnection.ApplicationSettings.UseOutOfProcessController;
 
                 // Attach a log scope that tags all messages to relay the TaskID and BackupID
-                using (Library.Logging.Log.StartScope(log =>
+                using (Library.Logging.Log.StartDecoratingScope(log =>
                 {
                     log[ILogWriteHandler.LiveLogEntry.LOG_EXTRA_TASKID] = data.TaskID.ToString();
                     log[ILogWriteHandler.LiveLogEntry.LOG_EXTRA_BACKUPID] = data.BackupID;
                 }))
                 using (tempfolder)
+                using (downloadFolder)
                 using (var controller = await CreateControllerAsync(url, options, sink, useOutOfProcess).ConfigureAwait(false))
                 {
                     try
@@ -1167,6 +1247,8 @@ namespace Duplicati.Server
                                     ? await controller.SyncRestoreAsync(GetExpandedSources(backup), data.FilterStrings).ConfigureAwait(false)
                                     : await controller.RestoreAsync(data.FilterStrings).ConfigureAwait(false);
                                 UpdateMetadataBase(databaseConnection, eventPollNotify, notificationUpdateService, backup, r);
+                                if (downloadFolder != null)
+                                    RegisterRestoreDownload(databaseConnection, backup, downloadFolder);
                                 return r;
                             }
                         case DuplicatiOperation.RestoreControlFiles:
@@ -1197,6 +1279,12 @@ namespace Duplicati.Server
                                 using (var tf = new Library.Utility.TempFile())
                                 {
                                     var r = await controller.CreateLogDatabaseAsync(tf).ConfigureAwait(false);
+
+                                    // A run-script-before script can stop the operation, and then
+                                    // no report was made, so there is nothing to offer for download
+                                    if (string.IsNullOrEmpty(r.TargetPath))
+                                        return r;
+
                                     var tempid = databaseConnection.RegisterTempFile("create-bug-report", r.TargetPath, DateTime.Now.AddDays(3));
 
                                     if (string.Equals(tf, r.TargetPath, Utility.ClientFilenameStringComparison))
@@ -1232,7 +1320,10 @@ namespace Duplicati.Server
                                 {
                                     // A sync job leaves no backup volumes at the destination, only the
                                     // copied files, which are kept, even if they look like volumes
-                                    if (backup.OperationType != OperationType.Sync && Utility.ParseBoolOption(data.ExtraOptions.AsReadOnly(), "delete-remote-files"))
+                                    data.ExtraOptions.TryGetValue(RemoteDestinationDelete.TaskOption, out var chosenDestinations);
+                                    if (backup.OperationType != OperationType.Sync && !string.IsNullOrWhiteSpace(chosenDestinations))
+                                        await DeleteRemoteDestinationsAsync(controller, backup, databaseConnection, applicationSettings, options, sink, useOutOfProcess, chosenDestinations.Split(',')).ConfigureAwait(false);
+                                    else if (backup.OperationType != OperationType.Sync && Utility.ParseBoolOption(data.ExtraOptions.AsReadOnly(), "delete-remote-files"))
                                         await controller.DeleteAllRemoteFilesAsync().ConfigureAwait(false);
 
                                     if (Utility.ParseBoolOption(data.ExtraOptions.AsReadOnly(), "delete-local-db"))
@@ -1337,10 +1428,15 @@ namespace Duplicati.Server
             finally
             {
                 data.SetController(null);
-                data.TaskFinished = DateTime.Now;
+                data.TaskFinished = DateTime.UtcNow;
                 eventPollNotify.SignalProgressUpdate(progressStateProviderService?.GenerateProgressState);
             }
         }
+
+        /// <summary>
+        /// The server-only option that controls if the task configuration is stored in the backup
+        /// </summary>
+        public const string STORE_TASK_CONFIG_OPTION = "store-task-config";
 
         /// <summary>
         /// The server-only option that enables the file system watcher for a backup
@@ -1501,6 +1597,100 @@ namespace Duplicati.Server
             }
         }
 
+        /// <summary>
+        /// Deletes the remote files of the chosen destinations of a job, the main one with the
+        /// controller of the task and each secondary one with a controller of its own. Every
+        /// destination is tried; a destination fails when it cannot be listed or a file is left.
+        /// Files deleted before are not looked for again, so a delete that is started again
+        /// only deletes what is left.
+        /// </summary>
+        /// <param name="controller">The controller of the task, for the main destination</param>
+        /// <param name="backup">The job</param>
+        /// <param name="databaseConnection">The server database</param>
+        /// <param name="applicationSettings">The settings of the server</param>
+        /// <param name="options">The options of the task</param>
+        /// <param name="sink">The message sink of the task</param>
+        /// <param name="useOutOfProcess">Whether the controllers run in a process of their own</param>
+        /// <param name="destinations">The keys of the destinations, checked when the task was added</param>
+        /// <exception cref="RemoteDestinationDeleteException">When the files of a destination could not be deleted</exception>
+        private static async Task DeleteRemoteDestinationsAsync(Library.Main.IController controller, IBackup backup, Connection databaseConnection, IApplicationSettings applicationSettings, Dictionary<string, string?> options, MessageSink sink, bool useOutOfProcess, IEnumerable<string> destinations)
+        {
+            var failed = new List<string>();
+            foreach (var key in destinations)
+            {
+                try
+                {
+                    IListRemoteResults result;
+                    if (key == RemoteDestinationDelete.PrimaryKey)
+                    {
+                        result = await controller.DeleteAllRemoteFilesAsync().ConfigureAwait(false);
+                    }
+                    else
+                    {
+                        var target = (backup.AdditionalTargetURLs ?? []).FirstOrDefault(x => x.TargetUrlKey == key)
+                            ?? throw new UserInformationException($"The job has no destination with the key: {key}", "RemoteDestinationsUnknown");
+
+                        // The secondary destination holds a copy of the files of the main one,
+                        // so the database of the job tells which of its files belong to the job
+                        var targetOptions = new Dictionary<string, string?>(options);
+                        targetOptions.Remove("remote-sync-json-config");
+                        targetOptions.Remove(RemoteDestinationDelete.TaskOption);
+                        foreach (var opt in target.Options ?? [])
+                            if (opt.Value != null && !opt.Key.Equals("url", StringComparison.OrdinalIgnoreCase) && !opt.Key.Equals("mode", StringComparison.OrdinalIgnoreCase) && !opt.Key.Equals("interval", StringComparison.OrdinalIgnoreCase))
+                                targetOptions[opt.Key] = opt.Value is JsonElement { ValueKind: JsonValueKind.String } element ? element.GetString() : opt.Value.ToString();
+
+                        using var targetController = await CreateControllerAsync(ApplyDuplicatiStorageCredentials(databaseConnection, target.TargetUrl), targetOptions, sink, useOutOfProcess).ConfigureAwait(false);
+                        await targetController.SetSecretProviderAsync(applicationSettings.SecretProvider).ConfigureAwait(false);
+                        result = await targetController.DeleteAllRemoteFilesAsync().ConfigureAwait(false);
+                    }
+
+                    if (result.Files?.Any() == true)
+                    {
+                        Library.Logging.Log.WriteWarningMessage(LOGTAG, "RemoteDestinationDeleteIncomplete", null, "{0} remote files of the destination {1} could not be deleted", result.Files.Count(), key);
+                        failed.Add(key);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    Library.Logging.Log.WriteWarningMessage(LOGTAG, "RemoteDestinationDeleteFailed", ex, "The remote files of the destination {0} could not be deleted: {1}", key, ex.Message);
+                    failed.Add(key);
+                }
+            }
+
+            if (failed.Count > 0)
+                throw new RemoteDestinationDeleteException(failed);
+        }
+
+        /// <summary>
+        /// Packs the files restored for download, registers the file and tells the user it is ready
+        /// </summary>
+        /// <param name="databaseConnection">The database connection</param>
+        /// <param name="backup">The backup that was restored</param>
+        /// <param name="folder">The folder the files were restored to</param>
+        private static void RegisterRestoreDownload(Connection databaseConnection, Serialization.Interface.IBackup backup, string folder)
+        {
+            var packed = RestoreDownload.Pack(folder);
+            if (packed == null)
+            {
+                Library.Logging.Log.WriteWarningMessage(LOGTAG, "RestoreDownloadEmpty", null, "No files were restored, so there is nothing to download");
+                return;
+            }
+
+            var tempid = databaseConnection.RegisterTempFile(RestoreDownload.TempFileOriginPrefix + packed.Value.Name, packed.Value.Path, DateTime.Now.Add(RestoreDownload.Lifetime));
+            databaseConnection.RegisterNotification(
+                NotificationType.Information,
+                "Restore ready for download",
+                $"The restored files are ready for download: {packed.Value.Name}",
+                null,
+                backup.ID,
+                RestoreDownload.NotificationActionPrefix + tempid,
+                null,
+                "RestoreDownloadReady",
+                "",
+                (n, a) => n
+            );
+        }
+
         private static async Task<Library.Main.IController> CreateControllerAsync(string url, Dictionary<string, string?> options, MessageSink sink, bool useOutOfProcess)
         {
             if (useOutOfProcess)
@@ -1513,7 +1703,7 @@ namespace Duplicati.Server
             if (data.Backup == null)
                 throw new ArgumentNullException(nameof(data.Backup));
 
-            var mode = ParseStoreTaskConfigMode(options.GetValueOrDefault("store-task-config"));
+            var mode = ParseStoreTaskConfigMode(options.GetValueOrDefault(STORE_TASK_CONFIG_OPTION));
             var encryptionEnabled = IsBackupEncryptionEnabled(options);
             var effectiveMode = mode.ResolvedTaskConfigMode(encryptionEnabled);
 

@@ -47,6 +47,32 @@ namespace Duplicati.Library.Main.Operation
             m_result = result;
         }
 
+        /// <summary>
+        /// Sets the result, keeping only the files that are not on this machine when asked to (#2669)
+        /// </summary>
+        /// <param name="filesets">The listed versions</param>
+        /// <param name="files">The listed files, or null</param>
+        private void SetResult(IEnumerable<IListResultFileset> filesets, IEnumerable<IListResultFile> files)
+            => m_result.SetResult(filesets, OnlyMissingFromSource(files));
+
+        /// <summary>
+        /// Keeps the files that are not at their path on this machine now, with
+        /// <c>--list-missing-from-source</c>. Folders are left out, as the files in them show them.
+        /// A list of a folder's contents or of the common prefix is not changed, as it lists folders.
+        /// </summary>
+        /// <param name="files">The listed files, or null</param>
+        /// <returns>The files to list</returns>
+        private IEnumerable<IListResultFile> OnlyMissingFromSource(IEnumerable<IListResultFile> files)
+        {
+            if (files == null || !m_options.ListMissingFromSource || m_options.ListFolderContents || m_options.ListPrefixOnly)
+                return files;
+
+            return files
+                .Where(f => !f.Path.EndsWith(System.IO.Path.DirectorySeparatorChar) && !f.Path.EndsWith(System.IO.Path.AltDirectorySeparatorChar))
+                .Where(f => !Library.Common.IO.SystemIO.IO_OS.FileExists(f.Path))
+                .ToArray();
+        }
+
         public async Task RunAsync(IBackendManager backendManager, IEnumerable<string> filterstrings, IFilter compositefilter)
         {
             var cancellationToken = m_result.TaskControl.ProgressToken;
@@ -89,7 +115,7 @@ namespace Duplicati.Library.Main.Operation
 
                     if (m_options.ListSetsOnly)
                     {
-                        m_result.SetResult(
+                        SetResult(
                             await filesets
                                 .QuickSetsAsync(m_result.TaskControl.ProgressToken)
                                 .Select(x => new ListResultFileset(x.Version, x.IsFullBackup, x.Time, x.FileCount, x.FileSizes, x.Label))
@@ -100,7 +126,7 @@ namespace Duplicati.Library.Main.Operation
                     }
                     else
                     {
-                        m_result.SetResult(
+                        SetResult(
                             await filesets
                                 .SetsAsync(m_result.TaskControl.ProgressToken)
                                 .Select(x => new ListResultFileset(x.Version, x.IsFullBackup, x.Time, x.FileCount, x.FileSizes, x.Label))
@@ -148,7 +174,7 @@ namespace Duplicati.Library.Main.Operation
                     .ConfigureAwait(false);
                 if (filter.Empty)
                 {
-                    m_result.SetResult(numberSeq, null);
+                    SetResult(numberSeq, null);
                     m_result.EncryptedFiles = filteredList.Any(x => !string.IsNullOrWhiteSpace(x.Value.EncryptionModule));
                     return;
                 }
@@ -162,11 +188,11 @@ namespace Duplicati.Library.Main.Operation
 
                 using (var tmpfile = await backendManager.GetAsync(firstEntry.File.Name, null, firstEntry.File.Size, allowParityRepair: true, cancellationToken).ConfigureAwait(false))
                 {
-                    VolumeReaderBase.UpdateOptionsFromManifest(RestoreHandler.GetCompressionModule(firstEntry.File.Name), tmpfile, m_options);
-                    using (var rd = new FilesetVolumeReader(RestoreHandler.GetCompressionModule(firstEntry.File.Name), tmpfile, m_options))
+                    VolumeReaderBase.UpdateOptionsFromManifest(RestoreHandler.GetCompressionModule(firstEntry.File.Name), tmpfile, m_options, firstEntry.File.Name);
+                    using (var rd = new FilesetVolumeReader(RestoreHandler.GetCompressionModule(firstEntry.File.Name), tmpfile, m_options, firstEntry.File.Name))
                         if (simpleList)
                         {
-                            m_result.SetResult(
+                            SetResult(
                                 numberSeq.Take(1),
                                 (from n in rd.Files
                                  where Library.Utility.FilterExpression.Matches(filter, n.Path)
@@ -201,7 +227,7 @@ namespace Duplicati.Library.Main.Operation
                 {
                     var flentry = filteredListMap[name];
                     using (tmpfile)
-                    using (var rd = new FilesetVolumeReader(flentry.CompressionModule, tmpfile, m_options))
+                    using (var rd = new FilesetVolumeReader(flentry.CompressionModule, tmpfile, m_options, name))
                     {
                         if (!await m_result.TaskControl.ProgressRendevouzAsync().ConfigureAwait(false))
                             return;
@@ -227,7 +253,7 @@ namespace Duplicati.Library.Main.Operation
                     }
                 }
 
-                m_result.SetResult(
+                SetResult(
                     numberSeq,
                     from n in res
                     orderby n.Key
@@ -240,7 +266,7 @@ namespace Duplicati.Library.Main.Operation
         {
             var parsedlist = (from n in rawlist
                               let p = Volumes.VolumeBase.ParseFilename(n)
-                              where p != null && p.FileType == RemoteVolumeType.Files
+                              where p != null && !p.IsParity && p.FileType == RemoteVolumeType.Files
                               orderby p.Time descending
                               select p).ToArray();
             return RestoreHandler.FilterNumberedFilelist(parsedlist, options.Time, options.Version).ToList();
@@ -268,7 +294,7 @@ namespace Duplicati.Library.Main.Operation
                 using (file)
                 {
                     var ent = map[name];
-                    var filesetData = VolumeReaderBase.GetFilesetData(ent.Value.CompressionModule, file, options);
+                    var filesetData = VolumeReaderBase.GetFilesetData(ent.Value.CompressionModule, file, options, name);
                     list.Add(new ListResultFileset(ent.Key, filesetData.IsFullBackup ? BackupType.FULL_BACKUP : BackupType.PARTIAL_BACKUP, ent.Value.Time.ToLocalTime(), -1, -1));
                 }
             }

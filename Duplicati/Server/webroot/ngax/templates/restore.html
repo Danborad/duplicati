@@ -1,5 +1,3 @@
-<script>$(function() { $( ".resizable" ).resizable(); });</script>
-
 <div class="restore" ng-class="{'restore-direct': IsBackupTemporary}" ng-controller="RestoreController">
 
     <div class="steps" ng-show="IsBackupTemporary &amp;&amp; restore_step &lt; 2">
@@ -61,8 +59,13 @@
                 </a>
             </div>
 
+            <div class="input checkbox">
+                <input type="checkbox" id="missingonly" ng-model="MissingOnly" ng-change="doSearch()" />
+                <label for="missingonly" translate>Only show the files that are no longer in the source</label>
+            </div>
+
             <div class="resizable filepicker">
-                <restore-file-picker id="restore_file_picker" ng-sources="Paths" ng-backup-id="BackupID" ng-timestamp="filesetStamps[RestoreVersion + '']" treedata="treedata" ng-selected="Selected" ng-search-filter="SearchFilter" ng-search-mode="InSearchMode"></restore-file-picker>
+                <restore-file-picker id="restore_file_picker" ng-sources="Paths" ng-backup-id="BackupID" ng-timestamp="filesetStamps[RestoreVersion + '']" treedata="treedata" ng-selected="Selected" ng-search-filter="SearchFilter" ng-search-mode="InSearchMode" ng-version="RestoreVersion"></restore-file-picker>
             </div>
             <!-- <div ng-repeat="value in Selected" >{{value}}</div> -->
             <div class="buttons">
@@ -84,6 +87,11 @@
                 <input id="restoretonewpath" type="radio" name="restorelocation" ng-model="RestoreLocation" value="custom" />
                 <label for="restoretonewpath" translate>Pick location</label>
             </div>
+            <div class="input checkbox multiple leftflush" ng-show="canRestoreToDownload()">
+                <input id="restoretodownload" type="radio" name="restorelocation" ng-model="RestoreLocation" value="download" />
+                <label for="restoretodownload" translate>Download in the browser</label>
+            </div>
+            <div ng-show="RestoreLocation == 'download'" translate>The files are restored to a temporary folder on the server, packed into one file, and offered in a notification. Use it for a few files, as a large restore needs the space twice.</div>
 
             <div ng-show="HideFolderBrowser" class="input text overlayButton multiple" style="max-width: none">
                 <label for="restore_path" translate>Folder path</label>
@@ -117,6 +125,10 @@
                 <input type="radio" id="restorenewcopy" name="restoreoverwrite" ng-model="RestoreMode" value="copy"  />
                 <label for="restorenewcopy" translate>Save different versions with timestamp in file name</label>
             </div>
+            <div class="input checkbox multiple leftflush">
+                <input type="radio" id="restoreskipexisting" name="restoreoverwrite" ng-model="RestoreMode" value="skip" />
+                <label for="restoreskipexisting" translate>Keep existing files and restore only the missing ones</label>
+            </div>
 
 
 
@@ -142,6 +154,7 @@
         <div ng-show="restore_step == 3 &amp;&amp; connecting == false">
             <h3>
                 <div class="hint-text" translate>Your files and folders have been restored successfully.</div>
+                <div class="hint-text" ng-show="RestoreLocation == 'download'" translate>Use the Download button in the notification to get them.</div>
             </h3>
             <div class="buttons">
                 <a href class="submit" ng-click="onClickComplete()" translate>OK</a>

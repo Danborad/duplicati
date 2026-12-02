@@ -95,6 +95,10 @@ public static class WebServerLoader
     /// </summary>
     public const string OPTION_WEBSERVICE_DISABLE_SIGNIN_TOKENS = "webservice-disable-signin-tokens";
     /// <summary>
+    /// Option for disabling restores that the browser downloads
+    /// </summary>
+    public const string OPTION_WEBSERVICE_DISABLE_RESTORE_DOWNLOAD = "webservice-disable-restore-download";
+    /// <summary>
     /// Option for switching reduced reporting on for this machine, stored as the operator setting
     /// </summary>
     public const string OPTION_REDUCED_REPORTING = "reduced-reporting";
@@ -179,6 +183,11 @@ public static class WebServerLoader
     /// Enables the folder status service for the TrayIcon
     /// </summary>
     public const string OPTION_WEBSERVICE_ENABLE_FOLDER_STATUS_SERVICE = "webservice-enable-folder-status-service";
+
+    /// <summary>
+    /// Option for enabling the MCP server endpoint
+    /// </summary>
+    public const string OPTION_WEBSERVICE_ENABLE_MCP_SERVER = "webservice-enable-mcp-server";
 
     /// <summary>
     /// Option for configuring HTTPS certificates automatically

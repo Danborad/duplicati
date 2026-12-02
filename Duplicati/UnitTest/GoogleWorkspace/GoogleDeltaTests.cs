@@ -658,9 +658,134 @@ public class GoogleDeltaTests
         var entries = await CollectAsync(MyDrive(provider), true);
         var content = entries.Single(x => x.Path == F(MyDrivePath, "A", "content"));
 
-        var ex = Assert.ThrowsAsync<UnauthorizedAccessException>(() => content.OpenRead(CancellationToken.None));
+        var ex = Assert.ThrowsAsync<SourceEntryAccessDeniedException>(() => content.OpenRead(CancellationToken.None));
         Assert.That(ex!.InnerException, Is.InstanceOf<Google.GoogleApiException>());
+        Assert.That(ex.Reason, Does.StartWith("cannotDownloadFile"), "The reason Drive gave reaches the warning");
         Assert.That(handler.CountRequests("alt=media"), Is.EqualTo(1), "A refusal is not retried");
+    }
+
+    private const string DOCX_MIME = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+    private static string GoogleDocFile(string id, string parent) => $"{{\"id\":\"{id}\",\"name\":\"{id}\",\"mimeType\":\"application/vnd.google-apps.document\",\"parents\":[\"{parent}\"],\"modifiedTime\":\"2024-01-01T00:00:00Z\"}}";
+
+    [Test]
+    [Category("GoogleWorkspace")]
+    public async Task DriveDocTooLargeForExportIsExportedThroughItsLinkAsync()
+    {
+        // Files.Export refuses an export over 10 MB; the export link Drive lists for the file
+        // has no such limit, so the document is exported through it
+        var exportUrl = "https://docs.google.com/feeds/download/documents/export/Export?id=D&exportFormat=docx";
+        var handler = FileChildren(new FakeGoogleHandler()
+            .Json("/changes?", Changes("9", Change(GoogleDocFile("D", "R"))))
+            .Sequence("/files/D/export", () => GoogleWorkspaceTestSupport.GoogleError(HttpStatusCode.Forbidden, "exportSizeLimitExceeded", "This file is too large to be exported."))
+            .Json("/files/D?", $"{{\"exportLinks\":{{\"{DOCX_MIME}\":\"{exportUrl}\"}}}}")
+            .Sequence("/feeds/download/", () => new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(Encoding.UTF8.GetBytes("large document")) }), "D");
+        var provider = CreateProvider(handler, new Dictionary<string, string> { [MyDriveKey] = StoredMap("5", "R") });
+
+        var entries = await CollectAsync(MyDrive(provider), true);
+        var content = entries.Single(x => x.Path == F(MyDrivePath, "D", "content"));
+
+        using (var stream = await content.OpenRead(CancellationToken.None))
+        using (var reader = new StreamReader(stream))
+            Assert.That(await reader.ReadToEndAsync(), Is.EqualTo("large document"));
+
+        Assert.That(handler.CountRequests("/files/D/export"), Is.EqualTo(1), "The refused export is not retried");
+        Assert.That(handler.Requests.Single(x => x.Contains("/files/D?", StringComparison.Ordinal)), Does.Contain("fields=exportLinks").And.Contain("supportsAllDrives=true"));
+        Assert.That(handler.CountRequests("/feeds/download/"), Is.EqualTo(1));
+        Assert.That(FolderMap.Deserialize(provider.ExportChangeTrackingState()[MyDriveKey])!.Token, Is.EqualTo("9"), "Nothing fails, so the drive advances");
+    }
+
+    [Test]
+    [Category("GoogleWorkspace")]
+    public async Task DriveDocTooLargeForExportWithoutALinkReportsTheRefusalAsync()
+    {
+        var handler = FileChildren(new FakeGoogleHandler()
+            .Json("/changes?", Changes("9", Change(GoogleDocFile("D", "R"))))
+            .Sequence("/files/D/export", () => GoogleWorkspaceTestSupport.GoogleError(HttpStatusCode.Forbidden, "exportSizeLimitExceeded", "This file is too large to be exported."))
+            .Json("/files/D?", "{\"exportLinks\":{\"application/pdf\":\"https://docs.google.com/feeds/download/documents/export/Export?id=D&exportFormat=pdf\"}}"), "D");
+        var provider = CreateProvider(handler, new Dictionary<string, string> { [MyDriveKey] = StoredMap("5", "R") });
+
+        var entries = await CollectAsync(MyDrive(provider), true);
+        var content = entries.Single(x => x.Path == F(MyDrivePath, "D", "content"));
+
+        var ex = Assert.ThrowsAsync<Google.GoogleApiException>(() => content.OpenRead(CancellationToken.None));
+        Assert.That(GoogleServiceErrors.IsExportSizeLimitExceeded(ex!), Is.True, "Without a link for the type, the original refusal is reported");
+        Assert.That(handler.CountRequests("/feeds/download/"), Is.EqualTo(0));
+    }
+
+    private static ChatAttachmentSourceEntry DriveChatAttachment(SourceProvider provider, string fileId)
+        => new ChatAttachmentSourceEntry(provider, D(UserPath, "UserChat", "DIRECT_MESSAGE", "s1", "m1"), new Google.Apis.HangoutsChat.v1.Data.Attachment
+        {
+            Name = "spaces/s1/messages/m1/attachments/a1",
+            DriveDataRef = new Google.Apis.HangoutsChat.v1.Data.DriveDataRef { DriveFileId = fileId }
+        }, provider.ApiHelper.GetChatService(USER), provider.ApiHelper.GetDriveService(USER));
+
+    [Test]
+    [Category("GoogleWorkspace")]
+    public async Task ChatAttachmentThatIsADocsEditorsFileIsExportedAsync()
+    {
+        // A Docs Editors file shared in a chat has no binary content: asking for it with
+        // alt=media is refused with fileNotDownloadable, so it is exported instead
+        var handler = new FakeGoogleHandler()
+            .Sequence("/files/D/export", () => new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(Encoding.UTF8.GetBytes("exported document")) })
+            .Json("/files/D?", "{\"mimeType\":\"application/vnd.google-apps.document\"}");
+        var provider = CreateProvider(handler, new Dictionary<string, string>());
+
+        using (var stream = await DriveChatAttachment(provider, "D").OpenRead(CancellationToken.None))
+        using (var reader = new StreamReader(stream))
+            Assert.That(await reader.ReadToEndAsync(), Is.EqualTo("exported document"));
+
+        Assert.That(handler.Requests.Single(x => x.Contains("/files/D?", StringComparison.Ordinal)), Does.Contain("fields=mimeType,size").And.Contain("supportsAllDrives=true"));
+        Assert.That(handler.Requests.Single(x => x.Contains("/files/D/export", StringComparison.Ordinal)), Does.Contain($"mimeType={DOCX_MIME}"));
+        Assert.That(handler.CountRequests("alt=media"), Is.EqualTo(0));
+    }
+
+    [Test]
+    [Category("GoogleWorkspace")]
+    public async Task ChatAttachmentTooLargeForExportIsExportedThroughItsLinkAsync()
+    {
+        var exportUrl = "https://docs.google.com/feeds/download/documents/export/Export?id=D&exportFormat=docx";
+        var handler = new FakeGoogleHandler()
+            .Sequence("/files/D/export", () => GoogleWorkspaceTestSupport.GoogleError(HttpStatusCode.Forbidden, "exportSizeLimitExceeded", "This file is too large to be exported."))
+            .Json("fields=exportLinks", $"{{\"exportLinks\":{{\"{DOCX_MIME}\":\"{exportUrl}\"}}}}")
+            .Json("/files/D?", "{\"mimeType\":\"application/vnd.google-apps.document\"}")
+            .Sequence("/feeds/download/", () => new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(Encoding.UTF8.GetBytes("large document")) });
+        var provider = CreateProvider(handler, new Dictionary<string, string>());
+
+        using (var stream = await DriveChatAttachment(provider, "D").OpenRead(CancellationToken.None))
+        using (var reader = new StreamReader(stream))
+            Assert.That(await reader.ReadToEndAsync(), Is.EqualTo("large document"));
+
+        Assert.That(handler.CountRequests("/feeds/download/"), Is.EqualTo(1));
+    }
+
+    [Test]
+    [Category("GoogleWorkspace")]
+    public async Task ChatAttachmentWithBinaryContentIsDownloadedAsync()
+    {
+        var handler = new FakeGoogleHandler()
+            .Sequence("alt=media", () => new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(Encoding.UTF8.GetBytes("binary")) })
+            .Json("/files/B?", "{\"mimeType\":\"application/pdf\",\"size\":\"6\"}");
+        var provider = CreateProvider(handler, new Dictionary<string, string>());
+
+        using (var stream = await DriveChatAttachment(provider, "B").OpenRead(CancellationToken.None))
+        using (var reader = new StreamReader(stream))
+            Assert.That(await reader.ReadToEndAsync(), Is.EqualTo("binary"));
+
+        Assert.That(handler.Requests.Single(x => x.Contains("alt=media", StringComparison.Ordinal)), Does.Contain("/files/B?").And.Contain("supportsAllDrives=true"));
+        Assert.That(handler.CountRequests("/export"), Is.EqualTo(0));
+    }
+
+    [Test]
+    [Category("GoogleWorkspace")]
+    public void ChatAttachmentRefusedToTheAccountIsAPermissionDenied()
+    {
+        var handler = new FakeGoogleHandler()
+            .Sequence("alt=media", () => GoogleWorkspaceTestSupport.GoogleError(HttpStatusCode.Forbidden, "cannotDownloadFile", "The user does not have permission to download this file."))
+            .Json("/files/B?", "{\"mimeType\":\"application/pdf\",\"size\":\"6\"}");
+        var provider = CreateProvider(handler, new Dictionary<string, string>());
+
+        var ex = Assert.ThrowsAsync<SourceEntryAccessDeniedException>(() => DriveChatAttachment(provider, "B").OpenRead(CancellationToken.None));
+        Assert.That(ex!.Reason, Does.StartWith("cannotDownloadFile"), "The reason Drive gave reaches the warning");
     }
 
     [Test]

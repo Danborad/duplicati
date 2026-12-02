@@ -53,8 +53,14 @@ public static class Program
                 Logout.Create(),
                 Import.Create(),
                 Export.Create(),
+                ExportLog.Create(),
+                UpdateBackup.Create(),
                 Health.Create(),
                 IssueForeverToken.Create(),
+                IssueMcpToken.Create(),
+                ListMcpTokens.Create(),
+                RevokeMcpToken.Create(),
+                Mcp.Create(),
                 ServerStatus.Create()
             };
 

@@ -22,6 +22,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
 using Duplicati.Library.Interface;
@@ -190,44 +191,7 @@ namespace Duplicati.Library.Main.Operation
                 expRecreateDb = true;
             }
 
-            var rawlist = await backendManager.ListAsync(null, m_result.TaskControl.ProgressToken).ConfigureAwait(false);
-
-            //First step is to examine the remote storage to see what
-            // kind of data we can find
-            var remotefiles =
-            (from x in rawlist
-             let n = VolumeBase.ParseFilename(x)
-             where
-                 n != null
-                     &&
-                 n.Prefix == m_options.Prefix
-             select n).ToArray(); //ToArray() ensures that we do not remote-request it multiple times
-
-            if (remotefiles.Length == 0)
-            {
-                if (!rawlist.Any())
-                    throw new UserInformationException("No files were found at the remote location, perhaps the target url is incorrect?", "EmptyRemoteLocation");
-                else
-                {
-                    var tmp =
-                (from x in rawlist
-                 let n = VolumeBase.ParseFilename(x)
-                 where
-                     n != null
-                 select n.Prefix).ToArray();
-
-                    var types = tmp.Distinct().ToArray();
-                    if (tmp.Length == 0)
-                        throw new UserInformationException(string.Format("Found {0} files at the remote storage, but none that could be parsed", rawlist.Count()), "EmptyRemoteLocation");
-                    else if (types.Length == 1)
-                        throw new UserInformationException(string.Format("Found {0} parse-able files with the prefix {1}, did you forget to set the backup prefix?", tmp.Length, types[0]), "EmptyRemoteLocationWithPrefix");
-                    else
-                        throw new UserInformationException(string.Format("Found {0} parse-able files (of {1} files) with different prefixes: {2}, did you forget to set the backup prefix?", tmp.Length, rawlist.Count(), string.Join(", ", types)), "EmptyRemoteLocationWithPrefix");
-                }
-            }
-
-            if (string.IsNullOrWhiteSpace(m_options.Passphrase) && remotefiles.Any(x => !string.IsNullOrWhiteSpace(x.EncryptionModule)))
-                throw new UserInformationException("The remote files are encrypted, but no passphrase was provided", "MissingPassphrase");
+            var remotefiles = await ListRemoteVolumesAsync(backendManager, m_options, m_result.TaskControl.ProgressToken).ConfigureAwait(false);
 
             //Then we select the filelist we should work with,
             // and create the filelist table to fit
@@ -331,7 +295,7 @@ namespace Duplicati.Library.Main.Operation
                         var parsed = VolumeBase.ParseFilename(name);
 
                         using var stream = new FileStream(tmpfile, FileMode.Open, FileAccess.Read, FileShare.Read);
-                        using var compressor = DynamicLoader.CompressionLoader.GetModule(parsed.CompressionModule, stream, ArchiveMode.Read, m_options.RawOptions);
+                        using var compressor = DynamicLoader.CompressionLoader.GetReader(parsed.CompressionModule, stream, m_options.RawOptions, name);
                         if (compressor == null)
                             throw new UserInformationException(Strings.Common.CompressionModuleNotLoaded(parsed.CompressionModule, name), "FailedToLoadCompressionModule");
 
@@ -449,10 +413,11 @@ namespace Duplicati.Library.Main.Operation
 
                     progress = 0;
 
-                    await foreach (var (tmpfile, hash, size, name) in backendManager.GetFilesOverlappedAsync(indexfiles, allowParityRepair: true, m_result.TaskControl.ProgressToken).ConfigureAwait(false))
+                    await foreach (var (download, name) in DownloadOverlappedAsync(backendManager, indexfiles, m_result.TaskControl.ProgressToken).ConfigureAwait(false))
                     {
                         try
                         {
+                            var (tmpfile, hash, size) = await download.ConfigureAwait(false);
                             if (!await m_result.TaskControl.ProgressRendevouzAsync().ConfigureAwait(false))
                             {
                                 await backendManager.WaitForEmptyAsync(restoredb, m_result.TaskControl.ProgressToken).ConfigureAwait(false);
@@ -475,7 +440,7 @@ namespace Duplicati.Library.Main.Operation
                                         .UpdateRemoteVolumeAsync(name, RemoteVolumeState.Verified, size, hash, m_result.TaskControl.ProgressToken)
                                         .ConfigureAwait(false);
 
-                                using (var svr = new IndexVolumeReader(RestoreHandler.GetCompressionModule(name), tmpfile, m_options, hashsize))
+                                using (var svr = new IndexVolumeReader(RestoreHandler.GetCompressionModule(name), tmpfile, m_options, hashsize, name))
                                 {
                                     foreach (var a in svr.Volumes)
                                     {
@@ -555,7 +520,7 @@ namespace Duplicati.Library.Main.Operation
                         {
                             //Not fatal
                             Logging.Log.WriteErrorMessage(LOGTAG, "IndexFileProcessingFailed", ex, "Failed to process index file: {0}", name);
-                            if (ex.IsAbortException())
+                            if (ex.IsAbortException() || !CanContinueWithout(download))
                             {
                                 m_result.EndTime = DateTime.UtcNow;
                                 // Implicit rollback
@@ -631,12 +596,13 @@ namespace Duplicati.Library.Main.Operation
                     }
 
                     progress = 0;
-                    await foreach (var (tmpfile, hash, size, name) in backendManager.GetFilesOverlappedAsync(lst, allowParityRepair: true, m_result.TaskControl.ProgressToken).ConfigureAwait(false))
+                    await foreach (var (download, name) in DownloadOverlappedAsync(backendManager, lst, m_result.TaskControl.ProgressToken).ConfigureAwait(false))
                     {
                         try
                         {
+                            var (tmpfile, hash, size) = await download.ConfigureAwait(false);
                             using (tmpfile)
-                            using (var rd = new BlockVolumeReader(RestoreHandler.GetCompressionModule(name), tmpfile, m_options))
+                            using (var rd = new BlockVolumeReader(RestoreHandler.GetCompressionModule(name), tmpfile, m_options, name))
                             {
                                 if (!await m_result.TaskControl.ProgressRendevouzAsync().ConfigureAwait(false))
                                 {
@@ -713,7 +679,7 @@ namespace Duplicati.Library.Main.Operation
                         catch (Exception ex)
                         {
                             Logging.Log.WriteWarningMessage(LOGTAG, "FailedRebuildingWithFile", ex, "Failed to use information from {0} to rebuild database: {1}", name, ex.Message);
-                            if (m_options.UnittestMode)
+                            if (m_options.UnittestMode || !CanContinueWithout(download))
                             {
                                 // Implicit rollback
                                 await restoredb.Transaction
@@ -802,6 +768,116 @@ namespace Duplicati.Library.Main.Operation
 
             m_result.EndTime = DateTime.UtcNow;
         }
+
+        /// <summary>
+        /// Lists the remote volumes that belong to the backup, and checks that they can be worked with.
+        /// </summary>
+        /// <param name="backendManager">The backend manager to list the remote files with.</param>
+        /// <param name="options">The options with the prefix and passphrase.</param>
+        /// <param name="cancellationToken">The cancellation token to monitor for cancellation requests.</param>
+        /// <returns>The parsed remote volumes with the prefix of the backup.</returns>
+        internal static async Task<IParsedVolume[]> ListRemoteVolumesAsync(IBackendManager backendManager, Options options, CancellationToken cancellationToken)
+        {
+            var rawlist = await backendManager.ListAsync(null, cancellationToken).ConfigureAwait(false);
+
+            //First step is to examine the remote storage to see what
+            // kind of data we can find.
+            // Parity files parse as the data volume they belong to, but are not volumes
+            // themselves, and are not tracked in the database.
+            var remotefiles =
+            (from x in rawlist
+             let n = VolumeBase.ParseFilename(x)
+             where
+                 n != null
+                     &&
+                 !n.IsParity
+                     &&
+                 n.Prefix == options.Prefix
+             select n).ToArray(); //ToArray() ensures that we do not remote-request it multiple times
+
+            if (remotefiles.Length == 0)
+            {
+                if (!rawlist.Any())
+                    throw new UserInformationException("No files were found at the remote location, perhaps the target url is incorrect?", "EmptyRemoteLocation");
+                else
+                {
+                    var tmp =
+                (from x in rawlist
+                 let n = VolumeBase.ParseFilename(x)
+                 where
+                     n != null
+                         &&
+                     !n.IsParity
+                 select n.Prefix).ToArray();
+
+                    var types = tmp.Distinct().ToArray();
+                    if (tmp.Length == 0)
+                        throw new UserInformationException(string.Format("Found {0} files at the remote storage, but none that could be parsed", rawlist.Count()), "EmptyRemoteLocation");
+                    else if (types.Length == 1)
+                        throw new UserInformationException(string.Format("Found {0} parse-able files with the prefix {1}, did you forget to set the backup prefix?", tmp.Length, types[0]), "EmptyRemoteLocationWithPrefix");
+                    else
+                        throw new UserInformationException(string.Format("Found {0} parse-able files (of {1} files) with different prefixes: {2}, did you forget to set the backup prefix?", tmp.Length, rawlist.Count(), string.Join(", ", types)), "EmptyRemoteLocationWithPrefix");
+                }
+            }
+
+            if (string.IsNullOrWhiteSpace(options.Passphrase) && remotefiles.Any(x => !string.IsNullOrWhiteSpace(x.EncryptionModule)))
+                throw new UserInformationException("The remote files are encrypted, but no passphrase was provided", "MissingPassphrase");
+
+            return remotefiles;
+        }
+
+        /// <summary>
+        /// Downloads volumes one at a time, and starts on the next one while a volume is processed.
+        /// Each download is returned as a task, so that one that fails does not end the sequence.
+        /// </summary>
+        /// <param name="backendManager">The backend manager to use for downloading files.</param>
+        /// <param name="volumes">The volumes to download.</param>
+        /// <param name="cancellationToken">The cancellation token.</param>
+        /// <returns>The completed downloads and the names of the volumes.</returns>
+        private static async IAsyncEnumerable<(Task<(TempFile File, string Hash, long Size)> Download, string Name)> DownloadOverlappedAsync(IBackendManager backendManager, IReadOnlyList<IRemoteVolume> volumes, [EnumeratorCancellation] CancellationToken cancellationToken)
+        {
+            Task<(TempFile File, string Hash, long Size)> Start(int index)
+                => index < volumes.Count
+                    ? backendManager.GetWithInfoAsync(volumes[index].Name, volumes[index].Hash, volumes[index].Size, allowParityRepair: true, cancellationToken)
+                    : null;
+
+            var next = Start(0);
+            try
+            {
+                for (var i = 0; i < volumes.Count; i++)
+                {
+                    var current = next;
+                    next = null;
+
+                    // Only one download at a time
+                    await Task.WhenAny(current).ConfigureAwait(false);
+                    next = Start(i + 1);
+                    yield return (current, volumes[i].Name);
+                }
+            }
+            finally
+            {
+                // Nothing uses a download that was started for the next volume when the processing stops
+                if (next != null)
+                    _ = next.ContinueWith(t =>
+                    {
+                        if (t.IsCompletedSuccessfully)
+                            t.Result.File.Dispose();
+                        else
+                            _ = t.Exception;
+                    }, CancellationToken.None, TaskContinuationOptions.None, TaskScheduler.Default);
+            }
+        }
+
+        /// <summary>
+        /// Tells whether the recreate can continue without a volume: it was downloaded, or it is damaged.
+        /// Other failures, such as a destination that does not answer, would also affect the next volumes.
+        /// </summary>
+        /// <param name="download">The completed download of the volume.</param>
+        /// <returns>True if the recreate can continue.</returns>
+        private static bool CanContinueWithout(Task<(TempFile File, string Hash, long Size)> download)
+            => !download.IsCanceled
+                && (!download.IsFaulted || download.Exception.InnerException is System.Security.Cryptography.CryptographicException);
 
         /// <summary>
         /// The maximum time a fileset timestamp may be newer than the label timestamp
@@ -927,8 +1003,19 @@ namespace Duplicati.Library.Main.Operation
 
             // Download all required block volumes and extract metadata blocks.
             var volumesToDownload = volumeInfo.Values.Cast<IRemoteVolume>().ToList();
-            await foreach (var (tmpfile, hash, size, name) in backendManager.GetFilesOverlappedAsync(volumesToDownload, allowParityRepair: true, cancellationToken).ConfigureAwait(false))
+            await foreach (var (download, name) in DownloadOverlappedAsync(backendManager, volumesToDownload, cancellationToken).ConfigureAwait(false))
             {
+                try
+                {
+                    await download.ConfigureAwait(false);
+                }
+                catch (Exception ex) when (CanContinueWithout(download))
+                {
+                    Logging.Log.WriteWarningMessage(LOGTAG, "MetadataVolumeProcessingFailed", ex, "Failed to process block volume {0} for metadata content restore", name);
+                    continue;
+                }
+
+                var (tmpfile, _, _) = await download.ConfigureAwait(false);
                 using (tmpfile)
                 {
                     if (!await m_result.TaskControl.ProgressRendevouzAsync().ConfigureAwait(false))
@@ -939,7 +1026,7 @@ namespace Duplicati.Library.Main.Operation
 
                     try
                     {
-                        using var reader = new BlockVolumeReader(RestoreHandler.GetCompressionModule(name), tmpfile, m_options);
+                        using var reader = new BlockVolumeReader(RestoreHandler.GetCompressionModule(name), tmpfile, m_options, name);
 
                         foreach (var bref in blocksForVolume)
                         {

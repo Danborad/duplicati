@@ -48,6 +48,10 @@ public class BackupPost : IEndpointV1
             => ExecuteSetEnabled(connection, GetBackup(connection, id), false))
             .RequireAuthorization();
 
+        group.MapPost("/backup/{id}/skip-next-run", ([FromServices] Connection connection, [FromServices] ISchedulerService schedulerService, [FromRoute] string id)
+            => ExecuteSkipNextRun(schedulerService, GetBackup(connection, id)))
+            .RequireAuthorization();
+
         group.MapPost("/backup/{id}/movedb", ([FromServices] Connection connection, [FromRoute] string id, [FromBody] Dto.UpdateDbPathInputDto input)
             => UpdateDatabasePath(connection, GetBackup(connection, id), input.path, true))
             .RequireAuthorization();
@@ -56,8 +60,8 @@ public class BackupPost : IEndpointV1
             => UpdateDatabasePath(connection, GetBackup(connection, id), input.path, false))
             .RequireAuthorization();
 
-        group.MapPost("/backup/{id}/restore", ([FromServices] Connection connection, [FromServices] IQueueRunnerService queueRunnerService, [FromServices] IApplicationSettings applicationSettings, [FromRoute] string id, [FromBody] Dto.RestoreInputDto input, CancellationToken cancellationToken)
-            => ExecuteRestoreAsync(connection, applicationSettings, id, queueRunnerService, input, cancellationToken))
+        group.MapPost("/backup/{id}/restore", ([FromServices] Connection connection, [FromServices] IBackupTaskService backupTaskService, [FromRoute] string id, [FromBody] Dto.RestoreInputDto input, CancellationToken cancellationToken)
+            => ExecuteRestoreAsync(GetBackup(connection, id), backupTaskService, input, cancellationToken))
             .RequireAuthorization();
 
         group.MapPost("/backup/{id}/createreport", ([FromServices] Connection connection, [FromServices] IQueueRunnerService queueRunnerService, [FromRoute] string id)
@@ -84,20 +88,20 @@ public class BackupPost : IEndpointV1
             => ExecuteCompact(GetBackup(connection, id), queueRunnerService))
             .RequireAuthorization();
 
-        group.MapPost("/backup/{id}/start", ([FromServices] Connection connection, [FromServices] IQueueRunnerService queueRunnerService, [FromRoute] string id, [FromQuery] bool? skipQueue)
-            => ExecuteRunBackup(GetBackup(connection, id), skipQueue ?? false, queueRunnerService))
+        group.MapPost("/backup/{id}/start", ([FromServices] Connection connection, [FromServices] IBackupTaskService backupTaskService, [FromRoute] string id, [FromQuery] bool? skipQueue)
+            => ExecuteRunBackup(GetBackup(connection, id), skipQueue ?? false, backupTaskService))
             .RequireAuthorization();
 
-        group.MapPost("/backup/{id}/run", ([FromServices] Connection connection, [FromServices] IQueueRunnerService queueRunnerService, [FromRoute] string id, [FromQuery] bool? skipQueue)
-            => ExecuteRunBackup(GetBackup(connection, id), skipQueue ?? false, queueRunnerService))
+        group.MapPost("/backup/{id}/run", ([FromServices] Connection connection, [FromServices] IBackupTaskService backupTaskService, [FromRoute] string id, [FromQuery] bool? skipQueue)
+            => ExecuteRunBackup(GetBackup(connection, id), skipQueue ?? false, backupTaskService))
             .RequireAuthorization();
 
         group.MapPost("/backup/{id}/report-remote-size", ([FromServices] Connection connection, [FromServices] IQueueRunnerService queueRunnerService, [FromRoute] string id)
             => ExecuteReportRemoteSize(GetBackup(connection, id), queueRunnerService))
             .RequireAuthorization();
 
-        group.MapPost("/backup/{id}/copytotemp", ([FromServices] Connection connection, [FromRoute] string id)
-            => ExecuteCopyToTemp(GetBackup(connection, id), connection))
+        group.MapPost("/backup/{id}/copytotemp", ([FromServices] Connection connection, [FromRoute] string id, [FromQuery(Name = CopyToTempDestination.QueryParameter)] string? destination)
+            => ExecuteCopyToTemp(GetBackup(connection, id), connection, destination))
             .RequireAuthorization();
 
         group.MapPost("/backup/{id}/restore-task-config", ([FromServices] Connection connection, [FromServices] IQueueRunnerService queueRunnerService, [FromRoute] string id)
@@ -125,6 +129,17 @@ public class BackupPost : IEndpointV1
         connection.SetBackupEnabled(backup, enabled);
     }
 
+    private static Dto.SkipNextRunOutputDto ExecuteSkipNextRun(ISchedulerService schedulerService, IBackup backup)
+    {
+        if (backup.IsTemporary)
+            throw new BadRequestException("Cannot skip a run of a temporary backup");
+
+        var next = schedulerService.SkipNextRun(backup.ID)
+            ?? throw new BadRequestException("The backup has no schedule");
+
+        return new Dto.SkipNextRunOutputDto("OK", next);
+    }
+
     private static void UpdateDatabasePath(Connection connection, IBackup backup, string targetpath, bool move)
     {
         if (string.IsNullOrWhiteSpace(targetpath))
@@ -143,28 +158,8 @@ public class BackupPost : IEndpointV1
 
 
 
-    private static async Task<Dto.TaskStartedDto> ExecuteRestoreAsync(Connection connection, IApplicationSettings applicationSettings, string id, IQueueRunnerService queueRunnerService, Dto.RestoreInputDto input, CancellationToken cancellationToken)
-    {
-        var backup = GetBackup(connection, id);
-        var restorepath = input.restore_path;
-        if (restorepath != null && restorepath.StartsWith("@"))
-        {
-            var res = await SharedRemoteOperation.ExpandUrlAsync(connection, applicationSettings, restorepath.Substring(1), id, input.connection_string_id ?? -1, input.source_prefix, cancellationToken);
-            if (!string.IsNullOrWhiteSpace(res.Url))
-                restorepath = "@" + res.Url;
-        }
-
-        return new Dto.TaskStartedDto("OK", queueRunnerService.AddTask(Runner.CreateRestoreTask(
-            backup,
-            input.paths ?? [],
-            Library.Utility.Timeparser.ParseTimeInterval(input.time, DateTime.Now),
-            restorepath,
-            input.overwrite,
-            input.permissions,
-            input.skip_metadata,
-            string.IsNullOrWhiteSpace(input.passphrase) ? null : input.passphrase,
-            input.options)));
-    }
+    private static async Task<Dto.TaskStartedDto> ExecuteRestoreAsync(IBackup backup, IBackupTaskService backupTaskService, Dto.RestoreInputDto input, CancellationToken cancellationToken)
+        => new Dto.TaskStartedDto("OK", (await backupTaskService.StartRestoreAsync(backup, input, cancellationToken).ConfigureAwait(false)).TaskID);
 
     private static Dto.TaskStartedDto ExecuteCreateReport(IBackup backup, IQueueRunnerService queueRunnerService)
         => new Dto.TaskStartedDto("OK", queueRunnerService.AddTask(Runner.CreateTask(DuplicatiOperation.CreateReport, backup)));
@@ -248,32 +243,23 @@ public class BackupPost : IEndpointV1
         return null;
     }
 
-    private static Dto.TaskStartedDto ExecuteRunBackup(IBackup backup, bool skipQueue, IQueueRunnerService queueRunnerService)
+    private static Dto.TaskStartedDto ExecuteRunBackup(IBackup backup, bool skipQueue, IBackupTaskService backupTaskService)
+        => new Dto.TaskStartedDto("OK", backupTaskService.StartBackup(backup, skipQueue).TaskID);
+
+    private static Dto.CreateBackupDto ExecuteCopyToTemp(IBackup backup, Connection connection, string? destination)
     {
-        var t = queueRunnerService.GetCurrentTask();
-        var bt = t?.BackupID;
-
-        // Already running
-        if (bt != null && backup.ID == bt)
-            return new Dto.TaskStartedDto("OK", t!.TaskID);
-
-        t = queueRunnerService.GetCurrentTasks().FirstOrDefault(x => x.BackupID == backup.ID);
-        if (t != null)
-            return new Dto.TaskStartedDto("OK", t.TaskID);
-
-        return new Dto.TaskStartedDto("OK", queueRunnerService.AddTask(Runner.CreateTask(DuplicatiOperation.BackupOrSync, backup), skipQueue));
-    }
-
-    private static Dto.CreateBackupDto ExecuteCopyToTemp(IBackup backup, Connection connection)
-    {
+        // The destination is checked before the copy is made
+        var target = CopyToTempDestination.Resolve(backup, destination);
         var ipx = Serializer.Deserialize<Server.Database.Backup>(new StringReader(Newtonsoft.Json.JsonConvert.SerializeObject(backup)));
+        if (target != null)
+            CopyToTempDestination.Apply(ipx, target);
 
         using (var tf = new Library.Utility.TempFile())
             ipx.SetDBPath(tf);
         ipx.ID = null;
 
         var assignedId = connection.RegisterTemporaryBackup(ipx, null);
-        return new Dto.CreateBackupDto(assignedId, ipx.IsTemporary);
+        return new Dto.CreateBackupDto(assignedId, true);
     }
 
     private static async Task<IEnumerable<RestoreTaskConfigElementDto>> ExecuteRestoreTaskConfigAsync(Connection connection, IQueueRunnerService queueRunnerService, IBackup backup)
@@ -296,6 +282,7 @@ public class BackupPost : IEndpointV1
 
             item.Backup.ID = null;
             item.Backup.SetDBPath(null);
+            item.Backup.RunAfterBackupID = null;
 
             var assignedId = connection.RegisterTemporaryBackup(item.Backup, item.Schedule);
 

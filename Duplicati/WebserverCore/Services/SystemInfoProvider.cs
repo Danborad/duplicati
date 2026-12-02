@@ -23,6 +23,7 @@ using Duplicati.Library.AutoUpdater;
 using Duplicati.Library.Localization;
 using Duplicati.Library.Snapshots;
 using Duplicati.Library.Utility.Options;
+using Duplicati.Library.RestAPI;
 using Duplicati.Server;
 using Duplicati.Server.Database;
 using Duplicati.Server.Serialization.Interface;
@@ -43,6 +44,12 @@ public class SystemInfoProvider(IApplicationSettings applicationSettings, Connec
     public const string BackupEnableDisableExtension = "v1:backup:enable-disable";
 
     /// <summary>
+    /// The API extension that signals the next scheduled run of a backup can be skipped,
+    /// with the "/backup/{id}/skip-next-run" endpoint
+    /// </summary>
+    public const string SkipNextRunExtension = "v1:backup:skip-next-run";
+
+    /// <summary>
     /// The API extension that signals Sync jobs can keep each run in a dated snapshot folder,
     /// with the "sync-snapshot-folders" and "sync-keep-snapshots" options
     /// </summary>
@@ -53,6 +60,51 @@ public class SystemInfoProvider(IApplicationSettings applicationSettings, Connec
     /// and restoring through the same endpoints as a backup restore
     /// </summary>
     public const string SyncRestoreExtension = "v1:backup:sync-restore";
+
+    /// <summary>
+    /// The API extension that signals the server has the MCP endpoint, toggled with the
+    /// "enable-mcp-server" server setting. It is reported whether the endpoint is on or off,
+    /// so a client can offer the switch.
+    /// </summary>
+    public const string McpServerExtension = "v2:mcp:server";
+
+    /// <summary>
+    /// The API extension that signals a backup can be set to run after another backup:
+    /// the backup "RunAfterBackupID" and "RunAfterCondition" fields
+    /// </summary>
+    public const string BackupRunAfterExtension = "v1:backup:run-after";
+
+    /// <summary>
+    /// The API extension that signals the server can shut down or restart the computer, or run the script from
+    /// the "post-queue-processing-script" server setting, when the task queue has run empty: the "serverstate/queue-completion-action" endpoints and the "QueueCompletionAction" status field.
+    /// The extension is reported on every server; the GET endpoint tells which actions the computer allows.
+    /// </summary>
+    public const string QueueCompletionActionExtension = "v1:serverstate:queue-completion-action";
+    /// <summary>
+    /// The API extension that signals a restore can be downloaded by the browser: the restore "download" field,
+    /// the "restore:download:{id}" notification action and the "/restore-download/{id}" endpoint.
+    /// It is not reported when the "webservice-disable-restore-download" option turns the feature off.
+    /// </summary>
+    public const string RestoreDownloadExtension = "v1:backup:restore-download";
+
+    /// <summary>
+    /// The API extension that signals the temporary backups, such as those made for a direct restore,
+    /// can be listed with "GET /backups/temporary"
+    /// </summary>
+    public const string TemporaryBackupListExtension = "v1:backups:temporary";
+
+    /// <summary>
+    /// The API extension that signals the status reports the result of the last update check:
+    /// the "UpdateCheckFinished" status field, when the check finished, and the "UpdateCheckError" status field,
+    /// why the check could not be done, or null when it was done
+    /// </summary>
+    public const string UpdateCheckErrorExtension = "v1:serverstate:update-check-error";
+    
+    /// <summary>
+    /// The API extension that signals exported configuration files carry the global advanced options
+    /// in the "GlobalSettings" field, and that the import takes "global_options" to ignore, merge or apply them
+    /// </summary>
+    public const string ExportGlobalSettingsExtension = "v1:backup:export-global-settings";
 
     /// <summary>
     /// The API extensions that are available
@@ -90,9 +142,20 @@ public class SystemInfoProvider(IApplicationSettings applicationSettings, Connec
         "v2:systemstatus",
         "v2:backup:restore-test",
         BackupEnableDisableExtension,
+        ExportGlobalSettingsExtension,
+        BackupRunAfterExtension,
+        QueueCompletionActionExtension,
+        SkipNextRunExtension,
+        CopyToTempDestination.ApiExtension,
+        RemoteDestinationDelete.ApiExtension,
+        RestoreDownloadExtension,
+        UpdateCheckErrorExtension,
         SyncSnapshotsExtension,
         SyncRestoreExtension,
+        McpServerExtension,
         "v2:backup:purge-files:suppress-compact",
+        TemporaryBackupListExtension,
+        Endpoints.V2.TestEmail.ApiExtension,
 
         // "v1:subscribe:scheduler",
     ];
@@ -445,7 +508,8 @@ public class SystemInfoProvider(IApplicationSettings applicationSettings, Connec
             SpecialFolders = systeminfo.SpecialFolders,
             APIExtensions = SupportedAPIExtensions
                 .Concat(Proprietary.LoaderHelper.Configuration.LicensedAPIExtensions)
-                .Where(ext => !disabledAPIExtensions.Contains(ext)).ToArray(),
+                .Where(ext => !disabledAPIExtensions.Contains(ext))
+                .Where(ext => ext != RestoreDownloadExtension || !connection.ApplicationSettings.DisableRestoreDownload).ToArray(),
             APIScopes = APIScopes,
             BrowserLocale = new SystemInfoDto.LocaleDto()
             {
@@ -460,7 +524,11 @@ public class SystemInfoProvider(IApplicationSettings applicationSettings, Connec
             DefaultOAuthURLv2 = AuthIdOptionsHelper.DUPLICATI_OAUTH_SERVICE_NEW,
             PowerModeProviders = systeminfo.PowerModeProviders,
             LocalLicenseStatus = SystemInfoDto.LicenseStatusDto.Map(Proprietary.LicenseChecker.LicenseHelper.GetLocalLicenseData()),
-            RemoteLicenseStatus = SystemInfoDto.LicenseStatusDto.Map(Proprietary.LicenseChecker.LicenseHelper.GetRemoteLicenseData())
+            RemoteLicenseStatus = SystemInfoDto.LicenseStatusDto.Map(Proprietary.LicenseChecker.LicenseHelper.GetRemoteLicenseData()),
+            DatabaseFieldsEncrypted = connection.ApplicationSettings.EncryptedFields,
+            PreloadSettingsPaths = PreloadSettingsLoader.GetPreloadSettingsPaths()
+                .Select(x => new SystemInfoDto.PreloadSettingsPathDto { Path = x.Path, Exists = x.Exists })
+                .ToArray()
         };
     }
 

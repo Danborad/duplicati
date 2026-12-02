@@ -167,10 +167,31 @@ backupApp.controller('EditBackupController', function ($rootScope, $scope, $rout
             });
         }
 
-        if (scope.manualSourcePath.substr(scope.manualSourcePath.length - 1, 1) != dirsep) {
+        function askIncludeFile() {
             DialogService.dialog(gettextCatalog.getString('Include a file?'), gettextCatalog.getString("The path does not end with a '{{dirsep}}' character, which means that you include a file, not a folder.\n\nDo you want to include the specified file?", {dirsep: dirsep}), [gettextCatalog.getString('No'), gettextCatalog.getString('Yes')], function(ix) {
                 if (ix == 1)
                     continuation();
+            });
+        }
+
+        if (scope.manualSourcePath.substr(scope.manualSourcePath.length - 1, 1) != dirsep) {
+            // Ask the server whether the path is a folder or a file, and only ask the user when it is neither
+            var path = scope.manualSourcePath;
+            scope.validatingSourcePath = true;
+
+            AppService.postJson('/filesystem/validate', {path: path + dirsep}).then(function() {
+                scope.validatingSourcePath = false;
+                scope.Backup.Sources.push(path + dirsep);
+                scope.manualSourcePath = null;
+            }, function() {
+                AppService.postJson('/filesystem/validate', {path: path}).then(function() {
+                    scope.validatingSourcePath = false;
+                    scope.Backup.Sources.push(path);
+                    scope.manualSourcePath = null;
+                }, function() {
+                    scope.validatingSourcePath = false;
+                    askIncludeFile();
+                });
             });
         } else {
             continuation();
@@ -445,8 +466,11 @@ backupApp.controller('EditBackupController', function ($rootScope, $scope, $rout
 
         if ($routeParams.backupid == null) {
 
+            // The server keeps the database path of a new backup only when asked to
+            var useExistingDb = false;
+
             function postDb() {
-                AppService.postJson('/backups', result).then(function() {
+                AppService.postJson('/backups' + (useExistingDb ? '?existingdb=true' : ''), result).then(function() {
                     $location.path('/');
                 }, AppUtils.connectionError);
             };
@@ -456,7 +480,9 @@ backupApp.controller('EditBackupController', function ($rootScope, $scope, $rout
                     function(resp) {
                         if (resp.data.Exists) {
                             DialogService.dialog(gettextCatalog.getString('Use existing database?'), gettextCatalog.getString('An existing local database for the storage has been found.\nRe-using the database will allow the command-line and server instances to work on the same remote storage.\n\n Do you wish to use the existing database?'), [gettextCatalog.getString('Cancel'), gettextCatalog.getString('Yes'), gettextCatalog.getString('No')], function(ix) {
-                                if (ix == 2)
+                                // The buttons are Cancel, Yes and No
+                                useExistingDb = ix == 1;
+                                if (useExistingDb)
                                     result.Backup.DBPath = resp.data.Path;
 
                                 if (ix == 1 || ix == 2)

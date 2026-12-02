@@ -21,6 +21,7 @@
 
 using System.Net.Http.Json;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using Duplicati.Library.AutoUpdater;
 using Duplicati.WebserverCore.Middlewares;
 using Duplicati.WebserverCore.Services;
@@ -41,13 +42,17 @@ public class Connection
     /// <param name="Metadata">The metadata of the backup</param>
     /// <param name="Schedule">The schedule of the backup</param>
     /// <param name="OperationType">The operation the backup performs when it runs</param>
+    /// <param name="RunAfterBackupID">The ID of the backup this backup runs after, or <c>null</c> if it has none</param>
+    /// <param name="RunAfterCondition">The outcome the other backup must have for this backup to run after it</param>
     public sealed record BackupEntry(
         string ID,
         string Name,
         string Description,
         Dictionary<string, string>? Metadata,
         BackupSchedule? Schedule,
-        Server.Serialization.OperationType OperationType
+        Server.Serialization.OperationType OperationType,
+        string? RunAfterBackupID,
+        Server.Serialization.RunAfterCondition RunAfterCondition
     );
 
     /// <summary>
@@ -82,13 +87,17 @@ public class Connection
         /// <param name="DBPath">The path to the local database</param>
         /// <param name="Metadata">The metadata of the backup</param>
         /// <param name="OperationType">The name of the operation type; missing from older servers</param>
+        /// <param name="RunAfterBackupID">The ID of the backup this backup runs after; missing from older servers</param>
+        /// <param name="RunAfterCondition">The name of the run-after condition; missing from older servers</param>
         public sealed record ResponseBackupDetailsEntry(
             string ID,
             string Name,
             string? Description,
             string? DBPath,
             Dictionary<string, string>? Metadata,
-            string? OperationType
+            string? OperationType,
+            string? RunAfterBackupID,
+            string? RunAfterCondition
         );
 
         /// <summary>
@@ -99,7 +108,11 @@ public class Connection
             => new BackupEntry(Backup.ID, Backup.Name, Backup.Description ?? "", Backup.Metadata, Schedule,
                 Enum.TryParse<Server.Serialization.OperationType>(Backup.OperationType, true, out var operationType)
                     ? operationType
-                    : Server.Serialization.OperationType.Backup);
+                    : Server.Serialization.OperationType.Backup,
+                string.IsNullOrWhiteSpace(Backup.RunAfterBackupID) ? null : Backup.RunAfterBackupID,
+                Enum.TryParse<Server.Serialization.RunAfterCondition>(Backup.RunAfterCondition, true, out var runAfterCondition)
+                    ? runAfterCondition
+                    : Server.Serialization.RunAfterCondition.Success);
     }
 
     /// <summary>
@@ -153,25 +166,21 @@ public class Connection
     /// <summary>
     /// Initializes a new instance of the <see cref="Connection"/> class
     /// </summary>
-    private Connection(HttpClient client)
+    /// <param name="client">The HTTP client, with the base address and authorization set</param>
+    internal Connection(HttpClient client)
     {
         this.client = client;
     }
 
     /// <summary>
-    /// Connects to the server
+    /// Creates the HTTP handler for requests to the server, which trusts the certificates given in the settings
+    /// and the self-signed certificate of a server whose database can be read
     /// </summary>
     /// <param name="settings">The settings to use for the connection</param>
-    /// <param name="obtainRefreshToken">Whether to obtain a refresh token</param>
     /// <param name="console">Console messages interceptor</param>
-    /// <returns>The connection</returns>
-    public static async Task<Connection> ConnectAsync(Settings settings, bool obtainRefreshToken = false, OutputInterceptor? console = null)
+    /// <returns>The handler</returns>
+    private static HttpClientHandler CreateHttpHandler(Settings settings, OutputInterceptor? console)
     {
-        if (console != null)
-            console.AppendConsoleMessage($"Connecting to {settings.HostUrl}...");
-        else
-            Console.WriteLine($"Connecting to {settings.HostUrl}...");
-
         var trustedCertificateHashes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         if (!string.IsNullOrWhiteSpace(settings.AcceptedHostCertificate))
             trustedCertificateHashes.UnionWith(settings.AcceptedHostCertificate.Split(new[] { ',', ';' }, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries));
@@ -224,6 +233,47 @@ public class Connection
                 acceptAll ? null : [.. trustedCertificateHashes],
                 settings.IgnoreRevocationFailure);
         }
+
+        return httpHandler;
+    }
+
+    /// <summary>
+    /// Creates a client that sends a fixed bearer token, does not log in, and has no request timeout.
+    /// It is used for the MCP endpoint, where a call can wait for minutes, and with an MCP token,
+    /// which the login endpoints do not accept.
+    /// </summary>
+    /// <param name="settings">The settings to use for the connection</param>
+    /// <param name="token">The token to send</param>
+    /// <param name="console">Console messages interceptor</param>
+    /// <returns>The client</returns>
+    public static HttpClient CreateTokenClient(Settings settings, string token, OutputInterceptor? console)
+    {
+        var client = new HttpClient(CreateHttpHandler(settings, console)) { Timeout = Timeout.InfiniteTimeSpan };
+        client.DefaultRequestHeaders.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", token);
+        return client;
+    }
+
+    /// <summary>
+    /// The access token this connection sends, or <c>null</c> if it has none.
+    /// Access tokens are short-lived, so a long-running caller has to connect again when it is refused.
+    /// </summary>
+    public string? AccessToken => client.DefaultRequestHeaders.Authorization?.Parameter;
+
+    /// <summary>
+    /// Connects to the server
+    /// </summary>
+    /// <param name="settings">The settings to use for the connection</param>
+    /// <param name="obtainRefreshToken">Whether to obtain a refresh token</param>
+    /// <param name="console">Console messages interceptor</param>
+    /// <returns>The connection</returns>
+    public static async Task<Connection> ConnectAsync(Settings settings, bool obtainRefreshToken = false, OutputInterceptor? console = null)
+    {
+        if (console != null)
+            console.AppendConsoleMessage($"Connecting to {settings.HostUrl}...");
+        else
+            Console.WriteLine($"Connecting to {settings.HostUrl}...");
+
+        var httpHandler = CreateHttpHandler(settings, console);
 
         var client = new HttpClient(httpHandler)
         {
@@ -309,7 +359,13 @@ public class Connection
         {
             // Try obtaining the password from the user
             if (string.IsNullOrWhiteSpace(settings.Password))
+            {
+                // A password cannot be typed when the input is not a terminal, as with the mcp command, where the input carries the protocol
+                if (Console.IsInputRedirected)
+                    throw new UserReportedException("A password is needed and cannot be asked for, as the input is not a terminal. Pass it with --password, or run the login command first.");
+
                 settings = settings with { Password = Library.Utility.Utility.ReadSecretFromConsole("Enter server password: ") };
+            }
 
             if (string.IsNullOrWhiteSpace(settings.Password))
                 throw new UserReportedException("Password is required");
@@ -446,6 +502,29 @@ public class Connection
     }
 
     /// <summary>
+    /// Updates a backup configuration with a partial configuration, keeping everything the patch does not mention
+    /// </summary>
+    /// <param name="backupId">The ID of the backup</param>
+    /// <param name="patch">The partial configuration, as described in <see cref="BackupPatch"/></param>
+    /// <returns>The updated backup</returns>
+    public async Task<BackupEntry> UpdateBackupAsync(string backupId, JsonObject patch)
+    {
+        var response = await client.GetAsync($"backup/{Uri.EscapeDataString(backupId)}");
+        await EnsureSuccessStatusCodeWithParsingAsync(response);
+
+        var current = JsonNode.Parse(await response.Content.ReadAsStringAsync()) as JsonObject
+            ?? throw new UserReportedException("Failed to parse response");
+
+        // The server reports secrets masked, and restores the stored values for masked values it receives back
+        var updated = BackupPatch.Apply(current, patch);
+        var putResponse = await client.PutAsync($"backup/{Uri.EscapeDataString(backupId)}",
+            new StringContent(updated.ToJsonString(), System.Text.Encoding.UTF8, "application/json"));
+        await EnsureSuccessStatusCodeWithParsingAsync(putResponse);
+
+        return await GetBackupAsync(backupId);
+    }
+
+    /// <summary>
     /// Runs a backup
     /// </summary>
     /// <param name="backupId">The ID of the backup</param>
@@ -492,6 +571,23 @@ public class Connection
         var response = await client.GetAsync("serverstate");
         await EnsureSuccessStatusCodeWithParsingAsync(response);
         return await response.Content.ReadFromJsonAsync<ServerState>()
+            ?? throw new InvalidDataException("Failed to parse server response");
+    }
+
+    /// <summary>
+    /// Gets one page of a log, with the newest entries first
+    /// </summary>
+    /// <param name="path">The path of the log, relative to the API</param>
+    /// <param name="offset">Only entries before this value of the paging field are returned, or null for the newest</param>
+    /// <param name="pageSize">The number of entries to ask for</param>
+    /// <param name="cancellationToken">The cancellation token</param>
+    /// <returns>The entries, as the server sent them</returns>
+    public async Task<List<JsonElement>> GetLogPageAsync(string path, long? offset, int pageSize, CancellationToken cancellationToken)
+    {
+        var query = $"{path}?pagesize={pageSize}" + (offset.HasValue ? $"&offset={offset.Value}" : "");
+        var response = await client.GetAsync(query, cancellationToken);
+        await EnsureSuccessStatusCodeWithParsingAsync(response);
+        return await response.Content.ReadFromJsonAsync<List<JsonElement>>(cancellationToken)
             ?? throw new InvalidDataException("Failed to parse server response");
     }
 
@@ -625,8 +721,9 @@ public class Connection
     /// <param name="password">The password to use</param>
     /// <param name="importMetadata">Whether to import metadata</param>
     /// <param name="extraSettings">Extra settings to apply to the imported backup</param>
+    /// <param name="expandEnvironmentVariables">Whether the server expands %VAR% environment variables in the configuration</param>
     /// <returns>The backup</returns>
-    public async Task<BackupEntry> ImportBackupAsync(string file, string? password, bool importMetadata, Dictionary<string, string> extraSettings)
+    public async Task<BackupEntry> ImportBackupAsync(string file, string? password, bool importMetadata, Dictionary<string, string> extraSettings, bool expandEnvironmentVariables = false)
     {
         var payload = JsonContent.Create(new
         {
@@ -634,7 +731,8 @@ public class Connection
             import_metadata = importMetadata,
             passphrase = password,
             direct = true,
-            replace_settings = extraSettings
+            replace_settings = extraSettings,
+            expand_env_vars = expandEnvironmentVariables
         });
         var response = await client.PostAsync("backups/import", payload);
         await EnsureSuccessStatusCodeWithParsingAsync(response);
@@ -680,6 +778,67 @@ public class Connection
         return accessToken;
     }
 
+
+    /// <summary>
+    /// The options for reading the MCP token responses, which use the server's property names and enum names
+    /// </summary>
+    private static readonly JsonSerializerOptions McpTokenJsonOptions = new()
+    {
+        PropertyNameCaseInsensitive = true,
+        Converters = { new System.Text.Json.Serialization.JsonStringEnumConverter() }
+    };
+
+    /// <summary>
+    /// Issues a token that gives an agent access to the MCP endpoint
+    /// </summary>
+    /// <param name="input">The name and scope of the token</param>
+    /// <returns>The description of the token, and the token itself</returns>
+    public async Task<WebserverCore.Dto.V2.CreateMcpTokenOutputDto> CreateMcpTokenAsync(WebserverCore.Dto.V2.CreateMcpTokenInputDto input)
+        => await ReadV2ResultAsync<WebserverCore.Dto.V2.CreateMcpTokenOutputDto>(
+            client.PostAsync(V2Uri("mcp/tokens"), JsonContent.Create(input, options: McpTokenJsonOptions)))
+            ?? throw new UserReportedException("Failed to parse response");
+
+    /// <summary>
+    /// Lists the issued MCP tokens
+    /// </summary>
+    /// <returns>The descriptions of the tokens</returns>
+    public async Task<WebserverCore.Dto.V2.McpTokenDto[]> ListMcpTokensAsync()
+        => await ReadV2ResultAsync<WebserverCore.Dto.V2.McpTokenDto[]>(client.GetAsync(V2Uri("mcp/tokens")))
+            ?? throw new UserReportedException("Failed to parse response");
+
+    /// <summary>
+    /// Revokes an MCP token
+    /// </summary>
+    /// <param name="id">The ID of the token</param>
+    /// <returns>The task</returns>
+    public async Task DeleteMcpTokenAsync(string id)
+        => await ReadV2ResultAsync<object>(client.DeleteAsync(V2Uri($"mcp/token/{Uri.EscapeDataString(id)}")));
+
+    /// <summary>
+    /// Builds the address of a V2 API endpoint; the client itself is rooted at the V1 API
+    /// </summary>
+    /// <param name="path">The path below the V2 API</param>
+    /// <returns>The address</returns>
+    private Uri V2Uri(string path)
+        => new(client.BaseAddress!, $"../v2/{path}");
+
+    /// <summary>
+    /// Reads the response of a V2 API endpoint, which reports failures in its envelope and not in the HTTP status
+    /// </summary>
+    /// <typeparam name="T">The type of the data in the envelope</typeparam>
+    /// <param name="responseTask">The task producing the response</param>
+    /// <returns>The data</returns>
+    private static async Task<T?> ReadV2ResultAsync<T>(Task<HttpResponseMessage> responseTask)
+    {
+        var response = await responseTask;
+        await EnsureSuccessStatusCodeWithParsingAsync(response);
+        var envelope = await response.Content.ReadFromJsonAsync<WebserverCore.Dto.V2.ResponseEnvelope<T>>(McpTokenJsonOptions)
+            ?? throw new UserReportedException("Failed to parse response");
+        if (!envelope.Success)
+            throw new UserReportedException(envelope.Error ?? $"The server reported the error {envelope.StatusCode}");
+
+        return envelope.Data;
+    }
 
     /// <summary>
     /// The server error structure for JSON deserialization

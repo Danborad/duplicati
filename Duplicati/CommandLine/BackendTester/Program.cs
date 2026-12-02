@@ -159,7 +159,7 @@ namespace Duplicati.CommandLine.BackendTester
             if (options.ContainsKey("failure-retries"))
                 retries = int.Parse(options["failure-retries"]);
 
-            var verificationRetries = 3;
+            var verificationRetries = DefaultVerificationRetries;
             if (options.ContainsKey("verification-retries"))
                 verificationRetries = int.Parse(options["verification-retries"]);
 
@@ -245,7 +245,7 @@ namespace Duplicati.CommandLine.BackendTester
                 var trimFilenameSpaces = Library.Utility.Utility.ParseBoolOption(options, "trim-filename-spaces");
                 var waitAfterUpload = TimeSpan.Zero;
                 var waitAfterDelete = TimeSpan.Zero;
-                var useStreaming = backend is IStreamingBackend streamingBackend && streamingBackend.SupportsStreaming && !disableStreaming;
+                var useStreaming = backend.GetCapabilityAsync<IStreamingBackend>(CancellationToken.None).Await() is { } streamingBackend && streamingBackend.SupportsStreaming && !disableStreaming;
 
                 var throttleUpload = 0L;
                 if (options.TryGetValue("throttle-upload", out var throttleUploadString))
@@ -343,7 +343,7 @@ namespace Duplicati.CommandLine.BackendTester
 
                     TempFile originalRenamedFile = null;
                     string renamedFileNewName = null;
-                    if (backend is IRenameEnabledBackend renameEnabledBackend)
+                    if (backend.GetCapabilityAsync<IRenameEnabledBackend>(CancellationToken.None).Await() is { } renameEnabledBackend)
                     {
                         // Rename the second file in the list, if there are more than one. If not, just do the first one.
                         int renameIndex = files.Count > 1 ? 1 : 0;
@@ -393,63 +393,64 @@ namespace Duplicati.CommandLine.BackendTester
                     {
                         using (var cf = new Duplicati.Library.Utility.TempFile())
                         {
-                            Exception e = null;
-                            Console.Write($"{LogTimeStamp}Downloading file {i} ... ");
-
-                            var sw = Stopwatch.StartNew();
-                            var throttleManager = new ThrottleManager() { Limit = throttleDownload };
-
-                            try
+                            Exception DownloadFile()
                             {
-                                Retry(async () =>
+                                Exception e = null;
+                                Console.Write($"{LogTimeStamp}Downloading file {i} ... ");
+
+                                var sw = Stopwatch.StartNew();
+                                var throttleManager = new ThrottleManager() { Limit = throttleDownload };
+
+                                try
                                 {
-                                    if (backend is IStreamingBackend streamingBackend && streamingBackend.SupportsStreaming && !disableStreaming)
+                                    Retry(async () =>
                                     {
-                                        using (var fs = new System.IO.FileStream(cf, System.IO.FileMode.Create, System.IO.FileAccess.Write, System.IO.FileShare.None))
-                                        using (var timeoutStream = new TimeoutObservingStream(fs) { WriteTimeout = readWriteTimeout })
-                                        using (var ts = new ThrottleEnabledStream(timeoutStream, throttleManager))
-                                        using (var nss = new NonSeekableStream(ts))
-                                            await streamingBackend.GetAsync(files[i].remotefilename, nss, timeoutStream.TimeoutToken);
-                                    }
-                                    else
-                                        await backend.GetAsync(files[i].remotefilename, cf, CancellationToken.None);
-                                }, retries).Await();
+                                        if (await backend.GetCapabilityAsync<IStreamingBackend>(CancellationToken.None).ConfigureAwait(false) is { } streamingBackend && streamingBackend.SupportsStreaming && !disableStreaming)
+                                        {
+                                            using (var fs = new System.IO.FileStream(cf, System.IO.FileMode.Create, System.IO.FileAccess.Write, System.IO.FileShare.None))
+                                            using (var timeoutStream = new TimeoutObservingStream(fs) { WriteTimeout = readWriteTimeout })
+                                            using (var ts = new ThrottleEnabledStream(timeoutStream, throttleManager))
+                                            using (var nss = new NonSeekableStream(ts))
+                                                await streamingBackend.GetAsync(files[i].remotefilename, nss, timeoutStream.TimeoutToken);
+                                        }
+                                        else
+                                            await backend.GetAsync(files[i].remotefilename, cf, CancellationToken.None);
+                                    }, retries).Await();
 
-                                e = null;
-                            }
-                            catch (Exception ex)
-                            {
-                                e = ex;
-                            }
-
-                            sw.Stop();
-
-                            if (e != null)
-                            {
-                                failAfterFinished = true;
-                                Console.WriteLine($"{LogTimeStamp}failed\n*** Error: {e} after {sw.ElapsedMilliseconds} ms");
-                            }
-                            else
-                                Console.WriteLine($" done in {sw.ElapsedMilliseconds} ms (~{Utility.FormatSizeString(files[i].length / sw.Elapsed.TotalSeconds)}/s)");
-
-                            Console.Write($"{LogTimeStamp}Checking hash ... ");
-
-                            using (var fs = new System.IO.FileStream(cf, System.IO.FileMode.Open, System.IO.FileAccess.Read))
-                                if (Convert.ToBase64String(sha.ComputeHash(fs)) != Convert.ToBase64String(files[i].hash))
+                                    e = null;
+                                }
+                                catch (Exception ex)
                                 {
-                                    if (dummyFileHash != null && Convert.ToBase64String(sha.ComputeHash(fs)) == Convert.ToBase64String(dummyFileHash))
-                                    {
-                                        failAfterFinished = true;
-                                        Console.WriteLine($"{LogTimeStamp}failed\n*** Downloaded file was the dummy file");
-                                    }
-                                    else
-                                    {
-                                        failAfterFinished = true;
-                                        Console.WriteLine($"{LogTimeStamp}failed\n*** Downloaded file was corrupt");
-                                    }
+                                    e = ex;
+                                }
+
+                                sw.Stop();
+
+                                if (e != null)
+                                {
+                                    failAfterFinished = true;
+                                    Console.WriteLine($"{LogTimeStamp}failed\n*** Error: {e} after {sw.ElapsedMilliseconds} ms");
                                 }
                                 else
+                                    Console.WriteLine($" done in {sw.ElapsedMilliseconds} ms (~{Utility.FormatSizeString(files[i].length / sw.Elapsed.TotalSeconds)}/s)");
+
+                                return e;
+                            }
+
+                            switch (DownloadUntilNotDummyFile(DownloadFile, cf, sha, files[i].hash, dummyFileHash, verificationRetries))
+                            {
+                                case DownloadedContent.DummyFile:
+                                    failAfterFinished = true;
+                                    Console.WriteLine($"{LogTimeStamp}failed\n*** Downloaded file was the dummy file");
+                                    break;
+                                case DownloadedContent.Corrupt:
+                                    failAfterFinished = true;
+                                    Console.WriteLine($"{LogTimeStamp}failed\n*** Downloaded file was corrupt");
+                                    break;
+                                default:
                                     Console.WriteLine("done");
+                                    break;
+                            }
                         }
                     }
 
@@ -502,7 +503,7 @@ namespace Duplicati.CommandLine.BackendTester
                 }
 
                 // Test quota retrieval
-                if (backend is IQuotaEnabledBackend quotaEnabledBackend)
+                if (backend.GetCapabilityAsync<IQuotaEnabledBackend>(CancellationToken.None).Await() is { } quotaEnabledBackend)
                 {
                     Console.WriteLine($"{LogTimeStamp}Checking quota...");
                     IQuotaInfo quota = null;
@@ -574,7 +575,7 @@ namespace Duplicati.CommandLine.BackendTester
 
             try
             {
-                if (backend is IStreamingBackend streamingBackend && streamingBackend.SupportsStreaming && !disableStreaming)
+                if (backend.GetCapabilityAsync<IStreamingBackend>(CancellationToken.None).Await() is { } streamingBackend && streamingBackend.SupportsStreaming && !disableStreaming)
                 {
                     using (var fs = new System.IO.FileStream(localfilename, System.IO.FileMode.Open, System.IO.FileAccess.Read, System.IO.FileShare.Read))
                     using (var timeoutStream = new TimeoutObservingStream(fs) { ReadTimeout = readWriteTimeout })
@@ -661,6 +662,69 @@ namespace Duplicati.CommandLine.BackendTester
                     Console.WriteLine($"{LogTimeStamp}File was already gone: {remotename}");
                 }
             }, retries);
+
+        /// <summary>
+        /// What a downloaded file holds, compared with the files that were uploaded under its name
+        /// </summary>
+        internal enum DownloadedContent
+        {
+            /// <summary>The file that was uploaded last</summary>
+            Expected,
+            /// <summary>The dummy file that the expected file replaced</summary>
+            DummyFile,
+            /// <summary>Neither of the uploaded files</summary>
+            Corrupt
+        }
+
+        /// <summary>
+        /// Tells which of the uploaded files a downloaded file is, by its hash
+        /// </summary>
+        /// <param name="filename">The downloaded file</param>
+        /// <param name="sha">The hash algorithm the uploaded files were hashed with</param>
+        /// <param name="expectedHash">The hash of the file that was uploaded last</param>
+        /// <param name="dummyFileHash">The hash of the dummy file it replaced, or null if there was none</param>
+        /// <returns>What the downloaded file holds</returns>
+        internal static DownloadedContent CompareDownloadedFile(string filename, System.Security.Cryptography.HashAlgorithm sha, byte[] expectedHash, byte[] dummyFileHash)
+        {
+            // The hash is computed once; the stream is at its end afterwards
+            byte[] hash;
+            using (var fs = new System.IO.FileStream(filename, System.IO.FileMode.Open, System.IO.FileAccess.Read))
+                hash = sha.ComputeHash(fs);
+
+            if (hash.AsSpan().SequenceEqual(expectedHash))
+                return DownloadedContent.Expected;
+            if (dummyFileHash != null && hash.AsSpan().SequenceEqual(dummyFileHash))
+                return DownloadedContent.DummyFile;
+            return DownloadedContent.Corrupt;
+        }
+
+        /// <summary>
+        /// Downloads a file until it is no longer the dummy file it replaced, or the attempts run out.
+        /// A backend can serve the old content of an overwritten file for a while, so the dummy file
+        /// is downloaded again before that is treated as a problem. Any other content is reported at once.
+        /// </summary>
+        /// <param name="download">Downloads the file and returns the error it failed with, or null</param>
+        /// <param name="filename">The file the download writes to</param>
+        /// <param name="sha">The hash algorithm the uploaded files were hashed with</param>
+        /// <param name="expectedHash">The hash of the file that was uploaded last</param>
+        /// <param name="dummyFileHash">The hash of the dummy file it replaced, or null if there was none</param>
+        /// <param name="verificationRetries">The number of times to download the file again</param>
+        /// <returns>What the last download held</returns>
+        internal static DownloadedContent DownloadUntilNotDummyFile(Func<Exception> download, string filename, System.Security.Cryptography.HashAlgorithm sha, byte[] expectedHash, byte[] dummyFileHash, int verificationRetries)
+        {
+            for (var attempt = 0; ; attempt++)
+            {
+                var error = download();
+                Console.Write($"{LogTimeStamp}Checking hash ... ");
+                var content = CompareDownloadedFile(filename, sha, expectedHash, dummyFileHash);
+                if (content != DownloadedContent.DummyFile || error != null || attempt >= verificationRetries)
+                    return content;
+
+                var delay = Utility.GetRetryDelay(TimeSpan.FromSeconds(1), attempt + 1, true);
+                Console.WriteLine($"{LogTimeStamp}the dummy file was returned, downloading again in {delay.TotalMilliseconds} ms");
+                Thread.Sleep(delay);
+            }
+        }
 
         /// <summary>
         /// Reads the remote folder until it reports no files, or the attempts run out.
@@ -854,6 +918,13 @@ namespace Duplicati.CommandLine.BackendTester
 
         private static string LogTimeStamp => $"[{DateTime.Now:HH:mm:ss fff}] ";
 
+        /// <summary>
+        /// The default number of re-checks of the remote file listing. With the delay that doubles
+        /// from one second, five re-checks wait up to 31 seconds; three waited 7 seconds, which the
+        /// OpenStack Swift destination sometimes needs more than
+        /// </summary>
+        internal const int DefaultVerificationRetries = 5;
+
         public static IList<ICommandLineArgument> SupportedCommands => [
             new CommandLineArgument("reruns", CommandLineArgument.ArgumentType.Integer, "The number of test runs to perform", "A number that describes how many times the test is performed", "5"),
             new CommandLineArgument("tempdir", CommandLineArgument.ArgumentType.Path, "The path used to store temporary files", "The backend tester will use the system default temp path. You can set this option to choose another path."),
@@ -871,7 +942,7 @@ namespace Duplicati.CommandLine.BackendTester
             new CommandLineArgument("wait-after-upload", CommandLineArgument.ArgumentType.Timespan, "Wait after all uploads", "A value that indicates how long to wait after all files are uploaded, to account for the backends eventual consistency", "0s"),
             new CommandLineArgument("wait-after-delete", CommandLineArgument.ArgumentType.Timespan, "Wait after all deletes", "A value that indicates how long to wait after each delete operation, to account for the backends eventual consistency", "0s"),
             new CommandLineArgument("failure-retries", CommandLineArgument.ArgumentType.Integer, "The number of retries for each operation", "An integer that indicates how many times an operation should be retried before giving up", "0"),
-            new CommandLineArgument("verification-retries", CommandLineArgument.ArgumentType.Integer, "The number of re-checks of the remote file listing", "An integer that indicates how many times the remote file listing is re-checked before a mismatch is reported as a problem, to account for the backends eventual consistency", "3"),
+            new CommandLineArgument("verification-retries", CommandLineArgument.ArgumentType.Integer, "The number of re-checks of the remote file listing", "An integer that indicates how many times the remote file listing is re-checked before a mismatch is reported as a problem, to account for the backends eventual consistency", DefaultVerificationRetries.ToString(CultureInfo.InvariantCulture)),
         ];
     }
 }

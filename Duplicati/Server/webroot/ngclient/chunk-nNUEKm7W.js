@@ -1,0 +1,1 @@
+import{Ot as Eg,S as Gn,pr as iw}from"./main-VYM6R2DR.js";var t=class n{static ɵfac=function(e){return new(e||n)};static ɵcmp=iw({type:n,selectors:[[`app-welcome`]],decls:1,vars:0,template:function(e,i){e&1&&Eg(0,`router-outlet`)},dependencies:[Gn],styles:[`[_nghost-%COMP%]{display:flex;flex-direction:column;min-height:100vh}`]})};export{t as default};

@@ -86,6 +86,11 @@ namespace Duplicati.Library.Main.Database.Local
         protected string? m_filesnewlydonetable;
 
         /// <summary>
+        /// The name of the temporary table that holds the order the files are restored in
+        /// </summary>
+        protected string? m_restoreordertable;
+
+        /// <summary>
         /// A semaphore used to ensure that only one thread can access the database at a time.
         /// </summary>
         private SemaphoreSlim m_dbLock = new(1, 1);
@@ -111,8 +116,9 @@ namespace Duplicati.Library.Main.Database.Local
         /// <param name="path">The path to the database file.</param>
         /// <param name="dbnew">An optional existing instance of <see cref="LocalRestoreDatabase"/> to use, or null to create a new one. Used to mimic constructor chaining.</param>
         /// <param name="token">A cancellation token to monitor for cancellation requests.</param>
+        /// <param name="tempTablesOnDisk">If the temporary tables of the restore are kept in a file instead of in memory.</param>
         /// <returns>A task that when awaited on, returns a new instance of <see cref="LocalRestoreDatabase"/>.</returns>
-        public static async Task<LocalRestoreDatabase> CreateAsync(string path, LocalRestoreDatabase? dbnew, CancellationToken token)
+        public static async Task<LocalRestoreDatabase> CreateAsync(string path, LocalRestoreDatabase? dbnew, CancellationToken token, bool tempTablesOnDisk = false)
         {
             dbnew ??= new LocalRestoreDatabase();
 
@@ -120,6 +126,18 @@ namespace Duplicati.Library.Main.Database.Local
                 await CreateLocalDatabaseAsync(path, "Restore", false, dbnew, token)
                     .ConfigureAwait(false);
             dbnew.ShouldCloseConnection = true;
+
+            // The temporary tables of a restore hold a row for every file and block to restore. In memory,
+            // as for the other operations, they grow with the size of the restore and can use gigabytes for
+            // millions of files (#7538). The connection is opened for the restore alone, and changing the
+            // setting drops the temporary tables, so it is changed here, before any of them is created.
+            if (tempTablesOnDisk)
+            {
+                await using (var cmd = dbnew.m_connection.CreateCommand(dbnew.m_rtr))
+                    await cmd.ExecuteNonQueryAsync("PRAGMA temp_store = FILE", token)
+                        .ConfigureAwait(false);
+                Logging.Log.WriteVerboseMessage(LOGTAG, "TempTablesOnDisk", null, "Keeping the temporary tables of the restore in a file");
+            }
 
             return dbnew;
         }
@@ -430,6 +448,9 @@ namespace Duplicati.Library.Main.Database.Local
                     .ToListAsync(cancellationToken: token)
                     .ConfigureAwait(false);
 
+                // The newest fileset where only folders were found
+                long? foldersOnlyFilesetId = null;
+
                 while (filesetIds.Count > 0)
                 {
                     var filesetId = filesetIds[0];
@@ -462,13 +483,14 @@ namespace Duplicati.Library.Main.Database.Local
                     await cmd.ExecuteNonQueryAsync($@"DROP TABLE IF EXISTS ""{m_tempblocktable}"" ", token)
                         .ConfigureAwait(false);
 
+                    // "TargetPath" is added by SetTargetPathsAsync, as a column that is computed and not stored
                     await cmd.ExecuteNonQueryAsync($@"
                         CREATE TEMPORARY TABLE ""{m_tempfiletable}"" (
                             ""ID"" INTEGER PRIMARY KEY,
                             ""Path"" TEXT NOT NULL,
                             ""BlocksetID"" INTEGER NOT NULL,
                             ""MetadataID"" INTEGER NOT NULL,
-                            ""TargetPath"" TEXT NULL,
+                            ""TargetPathOverride"" TEXT NULL,
                             ""DataVerified"" BOOLEAN NOT NULL,
                             ""LatestBlocksetId"" INTEGER,
                             ""LocalSourceExists"" BOOLEAN
@@ -693,23 +715,10 @@ namespace Duplicati.Library.Main.Database.Local
                         await EnsureAlternateDataStreamParentsAsync(filesetId, cmd, token).ConfigureAwait(false);
 
                     //creating indexes after insertion is much faster
-                    await cmd.ExecuteNonQueryAsync($@"
-                        CREATE INDEX ""{m_tempfiletable}_ID""
-                        ON ""{m_tempfiletable}"" (""ID"")
-                    ", token)
-                        .ConfigureAwait(false);
-
-                    await cmd.ExecuteNonQueryAsync($@"
-                        CREATE INDEX ""{m_tempfiletable}_TargetPath""
-                        ON ""{m_tempfiletable}"" (""TargetPath"")
-                    ", token)
-                        .ConfigureAwait(false);
-
-                    await cmd.ExecuteNonQueryAsync($@"
-                        CREATE INDEX ""{m_tempfiletable}_Path""
-                        ON ""{m_tempfiletable}"" (""Path"")
-                    ", token)
-                        .ConfigureAwait(false);
+                    // There is no index on "ID", which is the rowid, or on "TargetPath", which no query
+                    // looks up or sorts by. The temporary tables are kept in memory, and the
+                    // "TargetPath" index alone held more than a quarter of them (#7538).
+                    // The index on "Path" is only made for the legacy restore, see CreateFilePathIndexAsync.
 
                     // Both of these are joined on when the missing blocks are collected, and
                     // without them SQLite builds a transient index of its own for each join.
@@ -751,6 +760,34 @@ namespace Duplicati.Library.Main.Database.Local
                             return new Tuple<long, long>(filecount, filesize);
                         }
                     }
+
+                    // Symlinks and folders have no blockset, so they are not in the count above
+                    cmd.SetCommandAndParameters($@"
+                        SELECT
+                            COUNT(*),
+                            SUM(""BlocksetID"" = @SymlinkBlocksetId)
+                        FROM ""{m_tempfiletable}""
+                    ")
+                        .SetParameterValue("@SymlinkBlocksetId", SYMLINK_BLOCKSET_ID);
+                    var entrycount = 0L;
+                    var symlinkcount = 0L;
+                    await using (var rd = await cmd.ExecuteReaderAsync(writeLog: false, token).ConfigureAwait(false))
+                        if (await rd.ReadAsync(token).ConfigureAwait(false))
+                        {
+                            entrycount = rd.ConvertValueToInt64(0, 0);
+                            symlinkcount = rd.ConvertValueToInt64(1, 0);
+                        }
+
+                    if (symlinkcount > 0)
+                        break;
+
+                    // An older fileset can have files in the folders, but if
+                    // none has, the folders are restored from the newest one
+                    if (entrycount > 0)
+                        foldersOnlyFilesetId ??= filesetId;
+
+                    if (filesetIds.Count == 0 && foldersOnlyFilesetId.HasValue && foldersOnlyFilesetId.Value != filesetId)
+                        filesetIds.Add(foldersOnlyFilesetId.Value);
                 }
 
                 await m_rtr.CommitAsync(token: token).ConfigureAwait(false);
@@ -933,13 +970,16 @@ namespace Duplicati.Library.Main.Database.Local
         {
             const string belowMount = @"LOWER(SUBSTR(""Path"", 1, @MountLength)) = LOWER(@Mount)";
 
+            // An entry with no recorded local path gets an empty target path,
+            // as without an override the target path is computed from "Path"
+
             await using var cmd = m_connection.CreateCommand($@"
                 UPDATE ""{m_tempfiletable}""
-                SET ""TargetPath"" = (
+                SET ""TargetPathOverride"" = COALESCE((
                     SELECT json_extract(""md"".""Content"", @JsonPath)
                     FROM ""Metadataset"" ""md""
                     WHERE ""md"".""ID"" = ""{m_tempfiletable}"".""MetadataID""
-                )
+                ), '')
                 WHERE {belowMount}
             ")
                 .SetTransaction(m_rtr)
@@ -951,7 +991,7 @@ namespace Duplicati.Library.Main.Database.Local
             await cmd.SetCommandAndParameters($@"
                 DELETE FROM ""{m_tempfiletable}""
                 WHERE {belowMount}
-                AND ""TargetPath"" IS NULL
+                AND ""TargetPathOverride"" = ''
                 AND ""BlocksetID"" = @FolderBlocksetId
             ")
                 .SetParameterValue("@Mount", mountedPath)
@@ -1220,6 +1260,9 @@ namespace Duplicati.Library.Main.Database.Local
         /// <summary>
         /// Sets the target paths for files in the temporary file table.
         /// This method adjusts the target paths based on the largest prefix and destination provided.
+        /// The target paths are not stored: <c>"TargetPath"</c> is added as a virtual column that computes
+        /// them from <c>"Path"</c>, unless a path was set in <c>"TargetPathOverride"</c>. The temporary tables
+        /// are kept in memory, and the stored paths were a third of them (#7538).
         /// </summary>
         /// <param name="largest_prefix">The largest prefix path to use for adjusting target paths.</param>
         /// <param name="destination">The destination path to prepend to the target paths.</param>
@@ -1232,140 +1275,120 @@ namespace Duplicati.Library.Main.Database.Local
                 :
                 largest_prefix);
 
+            var restoreOnUnix = OperatingSystem.IsMacOS() || OperatingSystem.IsLinux();
+            var restoreOnWindows = OperatingSystem.IsWindows();
+            var windowsRoot = string.IsNullOrEmpty(destination) && restoreOnWindows && dirsep == "/"
+                ? Util.AppendDirSeparator(System.IO.Path.GetPathRoot(Library.Utility.TempFolder.SystemTempPath) ?? "").Replace("\\", "/")
+                : "";
+
+            var expression = GetTargetPathExpression(dirsep, largest_prefix, destination, restoreOnUnix, restoreOnWindows, windowsRoot);
+
             await using var cmd = m_connection.CreateCommand()
                 .SetTransaction(m_rtr);
+            await cmd.ExecuteNonQueryAsync($@"
+                ALTER TABLE ""{m_tempfiletable}""
+                ADD COLUMN ""TargetPath"" TEXT
+                GENERATED ALWAYS AS (COALESCE(""TargetPathOverride"", {expression})) VIRTUAL
+            ", token)
+                .ConfigureAwait(false);
+
+            await m_rtr.CommitAsync(token: token).ConfigureAwait(false);
+        }
+
+        /// <summary>
+        /// Gets the SQL expression that computes the target path of a file from its <c>"Path"</c>.
+        /// </summary>
+        /// <param name="dirsep">The directory separator of the backed up paths.</param>
+        /// <param name="largest_prefix">The prefix to remove from the paths, or empty to keep the full paths.</param>
+        /// <param name="destination">The folder to restore to, or empty to restore to the original location.</param>
+        /// <param name="restoreOnUnix">Whether the restore runs on Linux or macOS.</param>
+        /// <param name="restoreOnWindows">Whether the restore runs on Windows.</param>
+        /// <param name="windowsRoot">The root to restore Linux paths to on Windows, when there is no destination.</param>
+        /// <returns>The SQL expression.</returns>
+        internal static string GetTargetPathExpression(string dirsep, string largest_prefix, string destination, bool restoreOnUnix, bool restoreOnWindows, string windowsRoot)
+        {
+            const string path = @"""Path""";
+            string expression;
+
             if (string.IsNullOrEmpty(destination))
             {
                 //The string fixing here is meant to provide some non-random
                 // defaults when restoring cross OS, e.g. backup on Linux, restore on Windows
                 //This is mostly meaningless, and the user really should use --restore-path
 
-                if ((OperatingSystem.IsMacOS() || OperatingSystem.IsLinux()) && dirsep == "\\")
+                if (restoreOnUnix && dirsep == "\\")
                 {
                     // For Win -> Linux, we remove the colon from the drive letter, and use the drive letter as root folder
-                    await cmd.ExecuteNonQueryAsync($@"
-                        UPDATE ""{m_tempfiletable}""
-                        SET ""Targetpath"" =
-                        CASE
-                            WHEN SUBSTR(""Path"", 2, 1) == ':'
-                            THEN '\\' || SUBSTR(""Path"", 1, 1) || SUBSTR(""Path"", 3)
-                            ELSE ""Path""
-                        END
-                    ", token)
-                        .ConfigureAwait(false);
-
-                    await cmd.ExecuteNonQueryAsync($@"
-                        UPDATE ""{m_tempfiletable}""
-                        SET ""Targetpath"" =
-                        CASE
-                            WHEN SUBSTR(""Path"", 1, 2) == '\\'
-                            THEN '\\' || SUBSTR(""Path"", 2)
-                            ELSE ""Targetpath""
-                        END
-                    ", token)
-                        .ConfigureAwait(false);
-
+                    var driveLetter = $@"CASE WHEN SUBSTR({path}, 2, 1) == ':' THEN '\\' || SUBSTR({path}, 1, 1) || SUBSTR({path}, 3) ELSE {path} END";
+                    expression = $@"CASE WHEN SUBSTR({path}, 1, 2) == '\\' THEN '\\' || SUBSTR({path}, 2) ELSE {driveLetter} END";
                 }
-                else if (OperatingSystem.IsWindows() && dirsep == "/")
+                else if (restoreOnWindows && dirsep == "/")
                 {
                     // For Linux -> Win, we use the temporary folder's drive as the root path
-                    await cmd.SetCommandAndParameters($@"
-                        UPDATE ""{m_tempfiletable}""
-                        SET ""Targetpath"" =
-                            CASE
-                                WHEN SUBSTR(""Path"", 1, 1) == '/'
-                                THEN @Path || SUBSTR(""Path"", 2)
-                                ELSE ""Path""
-                            END
-                    ")
-                        .SetParameterValue("@Path", Util.AppendDirSeparator(System.IO.Path.GetPathRoot(Library.Utility.TempFolder.SystemTempPath) ?? "").Replace("\\", "/"))
-                        .ExecuteNonQueryAsync(true, token)
-                        .ConfigureAwait(false);
+                    expression = $@"CASE WHEN SUBSTR({path}, 1, 1) == '/' THEN {SqlStringLiteral(windowsRoot)} || SUBSTR({path}, 2) ELSE {path} END";
                 }
                 else
                 {
                     // Same OS, just use the path directly
-                    await cmd.ExecuteNonQueryAsync($@"
-                        UPDATE ""{m_tempfiletable}""
-                        SET ""Targetpath"" = ""Path""
-                    ", token)
-                        .ConfigureAwait(false);
+                    expression = path;
                 }
+            }
+            else if (string.IsNullOrEmpty(largest_prefix))
+            {
+                //Special case, restoring to new folder, but files are from different drives (no shared root on Windows)
+
+                // We use the format <restore path> / <drive letter> / <source path>
+                var driveLetter = $@"CASE WHEN SUBSTR({path}, 2, 1) == ':' THEN SUBSTR({path}, 1, 1) || SUBSTR({path}, 3) ELSE {path} END";
+
+                // For UNC paths, we use \\server\folder -> <restore path> / <servername> / <source path>,
+                // removing both leading separators, as the restore path already ends with one
+                expression = $@"CASE WHEN SUBSTR({path}, 1, 2) == '\\' THEN SUBSTR({path}, 3) ELSE {driveLetter} END";
             }
             else
             {
-                if (string.IsNullOrEmpty(largest_prefix))
-                {
-                    //Special case, restoring to new folder, but files are from different drives (no shared root on Windows)
-
-                    // We use the format <restore path> / <drive letter> / <source path>
-                    await cmd.ExecuteNonQueryAsync($@"
-                        UPDATE ""{m_tempfiletable}""
-                        SET ""TargetPath"" =
-                            CASE
-                                WHEN SUBSTR(""Path"", 2, 1) == ':'
-                                THEN SUBSTR(""Path"", 1, 1) || SUBSTR(""Path"", 3)
-                                ELSE ""Path""
-                            END
-                    ", token)
-                        .ConfigureAwait(false);
-
-                    // For UNC paths, we use \\server\folder -> <restore path> / <servername> / <source path>,
-                    // removing both leading separators, as the restore path already ends with one
-                    await cmd.ExecuteNonQueryAsync($@"
-                        UPDATE ""{m_tempfiletable}""
-                        SET ""TargetPath"" =
-                        CASE
-                            WHEN SUBSTR(""Path"", 1, 2) == '\\'
-                            THEN SUBSTR(""Path"", 3)
-                            ELSE ""TargetPath""
-                        END
-                    ", token)
-                        .ConfigureAwait(false);
-                }
-                else
-                {
-                    largest_prefix = Util.AppendDirSeparator(largest_prefix, dirsep);
-                    await cmd.SetCommandAndParameters($@"
-                        UPDATE ""{m_tempfiletable}""
-                        SET ""TargetPath"" = SUBSTR(""Path"", @PrefixLength)
-                    ")
-                        .SetParameterValue("@PrefixLength", largest_prefix.Length + 1)
-                        .ExecuteNonQueryAsync(true, token)
-                        .ConfigureAwait(false);
-                }
+                expression = $@"SUBSTR({path}, {Util.AppendDirSeparator(largest_prefix, dirsep).Length + 1})";
             }
 
             // Cross-os path remapping support
-            if ((OperatingSystem.IsMacOS() || OperatingSystem.IsLinux()) && dirsep == "\\")
+            if (restoreOnUnix && dirsep == "\\")
                 // For Win paths on Linux
-                await cmd.ExecuteNonQueryAsync($@"
-                    UPDATE ""{m_tempfiletable}""
-                    SET ""TargetPath"" = REPLACE(""TargetPath"", '\', '/')
-                ", token)
-                    .ConfigureAwait(false);
-            else if (OperatingSystem.IsWindows() && dirsep == "/")
+                expression = $@"REPLACE({expression}, '\', '/')";
+            else if (restoreOnWindows && dirsep == "/")
                 // For Linux paths on Windows
-                await cmd.ExecuteNonQueryAsync($@"
-                    UPDATE ""{m_tempfiletable}""
-                    SET ""TargetPath"" = REPLACE(REPLACE(""TargetPath"", '\', '_'), '/', '\')
-                ", token)
-                    .ConfigureAwait(false);
+                expression = $@"REPLACE(REPLACE({expression}, '\', '_'), '/', '\')";
 
+            // Paths are now relative with target-os naming system
+            // so we prefix them with the target path
             if (!string.IsNullOrEmpty(destination))
-            {
-                // Paths are now relative with target-os naming system
-                // so we prefix them with the target path
-                await cmd.SetCommandAndParameters($@"
-                    UPDATE ""{m_tempfiletable}""
-                    SET ""TargetPath"" = @Destination || ""TargetPath""
-                ")
-                    .SetParameterValue("@Destination", Util.AppendDirSeparator(destination))
-                    .ExecuteNonQueryAsync(true, token)
-                    .ConfigureAwait(false);
-            }
+                expression = $@"{SqlStringLiteral(Util.AppendDirSeparator(destination))} || {expression}";
 
-            await m_rtr.CommitAsync(token: token).ConfigureAwait(false);
+            return expression;
+        }
+
+        /// <summary>
+        /// Quotes a string as an SQL string literal. A generated column cannot use parameters.
+        /// </summary>
+        /// <param name="value">The string to quote.</param>
+        /// <returns>The SQL string literal.</returns>
+        private static string SqlStringLiteral(string value)
+            => "'" + value.Replace("'", "''") + "'";
+
+        /// <summary>
+        /// Indexes the paths of the files to restore. The legacy restore looks up the files by their path when it
+        /// looks for existing local copies of their blocks (<see cref="GetFilesAndSourceBlocksFastAsync"/>). No query
+        /// of the new restore uses the index, and it is about as large as the paths themselves (#7538).
+        /// </summary>
+        /// <param name="token">A cancellation token to monitor for cancellation requests.</param>
+        /// <returns>A task that completes when the index has been created.</returns>
+        public async Task CreateFilePathIndexAsync(CancellationToken token)
+        {
+            await using var cmd = m_connection.CreateCommand()
+                .SetTransaction(m_rtr);
+            await cmd.ExecuteNonQueryAsync($@"
+                CREATE INDEX IF NOT EXISTS ""{m_tempfiletable}_Path""
+                ON ""{m_tempfiletable}"" (""Path"")
+            ", token)
+                .ConfigureAwait(false);
         }
 
         /// <summary>
@@ -1478,7 +1501,7 @@ namespace Duplicati.Library.Main.Database.Local
         {
             await using var cmd = m_connection.CreateCommand($@"
                 UPDATE ""{m_tempfiletable}""
-                SET ""TargetPath"" = @TargetPath
+                SET ""TargetPathOverride"" = @TargetPath
                 WHERE ""ID"" = @ID
             ");
             await cmd
@@ -2549,6 +2572,64 @@ namespace Duplicati.Library.Main.Database.Local
         }
 
         /// <summary>
+        /// Returns the ID, target path and length of each file in the prepared restore file list.
+        /// Folders and symlinks (which use special blockset IDs without a corresponding
+        /// <c>Blockset</c> row) are not returned. The target paths must have been set.
+        /// </summary>
+        /// <param name="token">A cancellation token to monitor for cancellation requests.</param>
+        /// <returns>The ID, target path and length of each file.</returns>
+        public async IAsyncEnumerable<(long ID, string TargetPath, long Length)> GetFileTargetPathsAsync([EnumeratorCancellation] CancellationToken token)
+        {
+            if (m_tempfiletable == null)
+                yield break;
+
+            await using var cmd = m_connection.CreateCommand($@"
+                SELECT
+                    ""{m_tempfiletable}"".""ID"",
+                    ""{m_tempfiletable}"".""TargetPath"",
+                    ""Blockset"".""Length""
+                FROM ""{m_tempfiletable}""
+                INNER JOIN ""Blockset""
+                    ON ""{m_tempfiletable}"".""BlocksetID"" = ""Blockset"".""ID""
+            ")
+                .SetTransaction(m_rtr);
+
+            await using var rd = await cmd.ExecuteReaderAsync(writeLog: false, token).ConfigureAwait(false);
+            while (await rd.ReadAsync(token).ConfigureAwait(false))
+                yield return (rd.ConvertValueToInt64(0), rd.ConvertValueToString(1) ?? "", rd.ConvertValueToInt64(2));
+        }
+
+        /// <summary>
+        /// Removes the given entries from the prepared restore file list. Used by the
+        /// <c>--skip-existing-files</c> option to leave out the files that already exist in the target.
+        /// </summary>
+        /// <param name="ids">The IDs of the entries to remove.</param>
+        /// <param name="token">A cancellation token to monitor for cancellation requests.</param>
+        /// <returns>The number of entries removed from the restore list.</returns>
+        public async Task<long> RemoveFilesByIdAsync(IEnumerable<long> ids, CancellationToken token)
+        {
+            if (m_tempfiletable == null)
+                return 0;
+
+            var idList = ids as IList<long> ?? ids.ToList();
+            if (idList.Count == 0)
+                return 0;
+
+            // One statement for all the entries; a long list goes through a temporary table
+            await using var tmptable = await TemporaryDbValueList.CreateAsync(m_connection, m_rtr, idList, token)
+                .ConfigureAwait(false);
+            await using var cmd = m_connection.CreateCommand($@"
+                DELETE FROM ""{m_tempfiletable}""
+                WHERE ""ID"" IN (@IDs)
+            ")
+                .SetTransaction(m_rtr);
+            await cmd.ExpandInClauseParameterMssqliteAsync("@IDs", tmptable, token)
+                .ConfigureAwait(false);
+
+            return await cmd.ExecuteNonQueryAsync(writeLog: false, token).ConfigureAwait(false);
+        }
+
+        /// <summary>
         /// Removes files from the prepared restore file list whose size exceeds the given
         /// threshold. Used by the <c>--skip-files-larger-than</c> option to skip restoring
         /// files larger than the configured limit. The size is taken from the joined
@@ -2583,48 +2664,77 @@ namespace Duplicati.Library.Main.Database.Local
         }
 
         /// <summary>
-        /// Returns a list of files and symlinks to restore.
+        /// Removes files from the prepared restore file list that were last modified before
+        /// the given time, as recorded in the fileset being restored. Used by the
+        /// <c>--restore-files-modified-after</c> option. Folders and symlinks (which use
+        /// special negative blockset IDs) are never removed by this call.
         /// </summary>
-        /// <remarks>At its current state, this method is designed to be called by Duplicati.Library.Main.Operation.Restore.FileLister. It locks the database to ensure that calls from Duplicati.Library.Main.Operation.Restore.BlockManager do not interfere with each other.</remarks>
+        /// <param name="limit">The earliest modification time of a file to keep.</param>
         /// <param name="token">A cancellation token to monitor for cancellation requests.</param>
-        /// <returns>An asynchronous enumerable of FileRequest objects representing the files and symlinks to restore.</returns>
-        public async IAsyncEnumerable<FileRequest> GetFilesAndSymlinksToRestoreAsync([EnumeratorCancellation] CancellationToken token)
+        /// <returns>The number of files removed from the restore list.</returns>
+        public async Task<long> RemoveFilesModifiedBeforeAsync(DateTime limit, CancellationToken token)
         {
+            if (m_tempfiletable == null || m_restoreFilesetId < 0)
+                return 0;
+
+            await using var cmd = m_connection.CreateCommand($@"
+                DELETE FROM ""{m_tempfiletable}""
+                WHERE ""ID"" IN (
+                    SELECT ""{m_tempfiletable}"".""ID""
+                    FROM ""{m_tempfiletable}""
+                    INNER JOIN ""FilesetEntry""
+                        ON ""FilesetEntry"".""FileID"" = ""{m_tempfiletable}"".""ID""
+                    WHERE
+                        ""FilesetEntry"".""FilesetID"" = @FilesetId
+                        AND ""{m_tempfiletable}"".""BlocksetID"" >= 0
+                        AND ""FilesetEntry"".""Lastmodified"" < @Limit
+                )
+            ")
+                .SetTransaction(m_rtr)
+                .SetParameterValue("@FilesetId", m_restoreFilesetId)
+                .SetParameterValue("@Limit", limit.ToUniversalTime().Ticks);
+            return await cmd.ExecuteNonQueryAsync(writeLog: false, token).ConfigureAwait(false);
+        }
+
+        /// <summary>
+        /// Records the order in which the files and symlinks are restored, larger files first, so the
+        /// <see cref="Duplicati.Library.Main.Operation.Restore.FileLister"/> can read them in batches.
+        /// </summary>
+        /// <remarks>Reading every file at once kept the whole list in memory for the length of the restore,
+        /// about a kilobyte per file (#7538). Sorting again for every batch would make the reads grow with the
+        /// square of the number of files, so the order is sorted once into a table keyed by rank.</remarks>
+        /// <param name="token">A cancellation token to monitor for cancellation requests.</param>
+        /// <returns>A task that completes when the order is recorded.</returns>
+        public async Task PrepareRestoreOrderAsync(CancellationToken token)
+        {
+            if (m_tempfiletable == null)
+                throw new InvalidOperationException("No temporary file table set up for this restore.");
+
             await m_dbLock.WaitAsync(token).ConfigureAwait(false);
             try
             {
-                // Order by length descending, so that larger files are restored first.
-                await using var cmd = m_connection.CreateCommand($@"
-                    SELECT
-                        ""F"".""ID"",
-                        ""F"".""Path"",
-                        ""F"".""TargetPath"",
-                        IFNULL(""B"".""FullHash"", ''),
-                        IFNULL(""B"".""Length"", 0) AS ""Length"",
-                        ""F"".""BlocksetID""
+                m_restoreordertable = $"RestoreOrder-{m_temptabsetguid}";
+                await using var cmd = m_connection.CreateCommand()
+                    .SetTransaction(m_rtr);
+                await cmd.ExecuteNonQueryAsync($@"DROP TABLE IF EXISTS ""{m_restoreordertable}""", token)
+                    .ConfigureAwait(false);
+                await cmd.ExecuteNonQueryAsync($@"
+                    CREATE TEMPORARY TABLE ""{m_restoreordertable}"" (
+                        ""Rank"" INTEGER PRIMARY KEY,
+                        ""FileID"" INTEGER NOT NULL
+                    )
+                ", token)
+                    .ConfigureAwait(false);
+                await cmd.ExecuteNonQueryAsync($@"
+                    INSERT INTO ""{m_restoreordertable}"" (""FileID"")
+                    SELECT ""F"".""ID""
                     FROM ""{m_tempfiletable}"" ""F""
                     LEFT JOIN ""Blockset"" ""B""
                         ON ""F"".""BlocksetID"" = ""B"".""ID""
                     WHERE ""F"".""BlocksetID"" != {Library.Utility.Utility.FormatInvariantValue(FOLDER_BLOCKSET_ID)}
-                    ORDER BY ""Length"" DESC
-                ")
-                    .SetTransaction(m_rtr);
-
-                await using var rd = await cmd.ExecuteReaderAsync(writeLog: false, token).ConfigureAwait(false);
-                while (await rd.ReadAsync(token).ConfigureAwait(false))
-                    yield return new FileRequest(
-                        ID: rd.ConvertValueToInt64(0),
-                        OriginalPath: rd.ConvertValueToString(1) ?? throw new InvalidOperationException("OriginalPath cannot be null"),
-                        TargetPath: rd.ConvertValueToString(2) ?? throw new InvalidOperationException("TargetPath cannot be null"),
-                        Hash: rd.ConvertValueToString(3) ?? throw new InvalidOperationException("Hash cannot be null"),
-                        Length: rd.ConvertValueToInt64(4),
-                        BlocksetID: rd.ConvertValueToInt64(5),
-                        HasRestoredEntriesBelow: false,
-                        IsPriorityFile: false,
-                        IsAlternateDataStream: false,
-                        Version: 0,
-                        BackupTimestamp: default
-                    );
+                    ORDER BY IFNULL(""B"".""Length"", 0) DESC, ""F"".""ID""
+                ", token)
+                    .ConfigureAwait(false);
             }
             finally
             {
@@ -2633,21 +2743,83 @@ namespace Duplicati.Library.Main.Database.Local
         }
 
         /// <summary>
-        /// Returns a list of folders to restore. Used to restore folder metadata.
+        /// Returns a batch of the files and symlinks to restore, in the order recorded by <see cref="PrepareRestoreOrderAsync"/>.
         /// </summary>
-        /// <remarks>At its current state, this method is designed to be called by Duplicati.Library.Main.Operation.Restore.FileLister. It locks the database to ensure that calls from Duplicati.Library.Main.Operation.Restore.BlockManager do not interfere with each other.</remarks>
+        /// <remarks>At its current state, this method is designed to be called by Duplicati.Library.Main.Operation.Restore.FileLister. It locks the database to ensure that calls from Duplicati.Library.Main.Operation.Restore.BlockManager do not interfere with each other, and the lock is only held while a batch is read.</remarks>
+        /// <param name="afterRank">The rank of the last file of the previous batch, or 0 for the first batch.</param>
+        /// <param name="count">The maximum number of files to return.</param>
         /// <param name="token">A cancellation token to monitor for cancellation requests.</param>
-        /// <returns>An asynchronous enumerable of FileRequest objects representing the folders to restore.</returns>
-        public async IAsyncEnumerable<FileRequest> GetFolderMetadataToRestoreAsync([EnumeratorCancellation] CancellationToken token)
+        /// <returns>The files of the batch with their ranks; an empty list after the last file.</returns>
+        public async Task<List<(long Rank, FileRequest File)>> GetFilesAndSymlinksToRestoreAsync(long afterRank, int count, CancellationToken token)
+        {
+            if (m_restoreordertable == null)
+                throw new InvalidOperationException("The restore order has not been prepared.");
+
+            await m_dbLock.WaitAsync(token).ConfigureAwait(false);
+            try
+            {
+                await using var cmd = m_connection.CreateCommand($@"
+                    SELECT
+                        ""O"".""Rank"",
+                        ""F"".""ID"",
+                        ""F"".""Path"",
+                        ""F"".""TargetPath"",
+                        IFNULL(""B"".""FullHash"", ''),
+                        IFNULL(""B"".""Length"", 0),
+                        ""F"".""BlocksetID""
+                    FROM ""{m_restoreordertable}"" ""O""
+                    INNER JOIN ""{m_tempfiletable}"" ""F""
+                        ON ""F"".""ID"" = ""O"".""FileID""
+                    LEFT JOIN ""Blockset"" ""B""
+                        ON ""F"".""BlocksetID"" = ""B"".""ID""
+                    WHERE ""O"".""Rank"" > @AfterRank
+                    ORDER BY ""O"".""Rank""
+                    LIMIT @Count
+                ")
+                    .SetTransaction(m_rtr)
+                    .SetParameterValue("@AfterRank", afterRank)
+                    .SetParameterValue("@Count", count);
+
+                var batch = new List<(long, FileRequest)>();
+                await using var rd = await cmd.ExecuteReaderAsync(writeLog: false, token).ConfigureAwait(false);
+                while (await rd.ReadAsync(token).ConfigureAwait(false))
+                    batch.Add((rd.ConvertValueToInt64(0), new FileRequest(
+                        ID: rd.ConvertValueToInt64(1),
+                        OriginalPath: rd.ConvertValueToString(2) ?? throw new InvalidOperationException("OriginalPath cannot be null"),
+                        TargetPath: rd.ConvertValueToString(3) ?? throw new InvalidOperationException("TargetPath cannot be null"),
+                        Hash: rd.ConvertValueToString(4) ?? throw new InvalidOperationException("Hash cannot be null"),
+                        Length: rd.ConvertValueToInt64(5),
+                        BlocksetID: rd.ConvertValueToInt64(6),
+                        HasRestoredEntriesBelow: false,
+                        IsPriorityFile: false,
+                        IsAlternateDataStream: false,
+                        Version: 0,
+                        BackupTimestamp: default
+                    )));
+                return batch;
+            }
+            finally
+            {
+                m_dbLock.Release();
+            }
+        }
+
+        /// <summary>
+        /// Returns a batch of the folders to restore, in the order of their IDs. Used to restore folder metadata.
+        /// </summary>
+        /// <remarks>At its current state, this method is designed to be called by Duplicati.Library.Main.Operation.Restore.FileLister. It locks the database to ensure that calls from Duplicati.Library.Main.Operation.Restore.BlockManager do not interfere with each other, and the lock is only held while a batch is read.</remarks>
+        /// <param name="afterId">The ID of the last folder of the previous batch, or 0 for the first batch.</param>
+        /// <param name="count">The maximum number of folders to return.</param>
+        /// <param name="token">A cancellation token to monitor for cancellation requests.</param>
+        /// <returns>The folders of the batch; an empty list after the last folder.</returns>
+        public async Task<List<FileRequest>> GetFolderMetadataToRestoreAsync(long afterId, int count, CancellationToken token)
         {
             await m_dbLock.WaitAsync(token).ConfigureAwait(false);
 
             try
             {
-                await using var cmd = m_connection.CreateCommand();
-                cmd.SetTransaction(m_rtr);
                 var str_folderblocksetid = Library.Utility.Utility.FormatInvariantValue(FOLDER_BLOCKSET_ID);
-                await using var rd = await cmd.ExecuteReaderAsync($@"
+                await using var cmd = m_connection.CreateCommand($@"
                     SELECT
                         ""F"".""ID"",
                         '',
@@ -2657,14 +2829,21 @@ namespace Duplicati.Library.Main.Database.Local
                         {str_folderblocksetid}
                     FROM ""{m_tempfiletable}"" ""F""
                     WHERE
-                        ""F"".""BlocksetID"" = {str_folderblocksetid}
+                        ""F"".""ID"" > @AfterId
+                        AND ""F"".""BlocksetID"" = {str_folderblocksetid}
                         AND ""F"".""MetadataID"" IS NOT NULL
                         AND ""F"".""MetadataID"" >= 0
-                ", token)
-                        .ConfigureAwait(false);
+                    ORDER BY ""F"".""ID""
+                    LIMIT @Count
+                ")
+                    .SetTransaction(m_rtr)
+                    .SetParameterValue("@AfterId", afterId)
+                    .SetParameterValue("@Count", count);
 
+                var batch = new List<FileRequest>();
+                await using var rd = await cmd.ExecuteReaderAsync(writeLog: false, token).ConfigureAwait(false);
                 while (await rd.ReadAsync(token).ConfigureAwait(false))
-                    yield return new FileRequest(
+                    batch.Add(new FileRequest(
                         ID: rd.ConvertValueToInt64(0),
                         OriginalPath: rd.ConvertValueToString(1) ?? throw new InvalidOperationException("OriginalPath cannot be null"),
                         TargetPath: rd.ConvertValueToString(2) ?? throw new InvalidOperationException("TargetPath cannot be null"),
@@ -2676,7 +2855,8 @@ namespace Duplicati.Library.Main.Database.Local
                         IsAlternateDataStream: false,
                         Version: 0,
                         BackupTimestamp: default
-                    );
+                    ));
+                return batch;
             }
             finally
             {
@@ -2917,6 +3097,15 @@ namespace Duplicati.Library.Main.Database.Local
                 }
                 catch (Exception ex) { Logging.Log.WriteWarningMessage(LOGTAG, "CleanupError", ex, "Cleanup error: {0}", ex.Message); }
                 finally { m_tempfiletable = null; }
+
+            if (m_restoreordertable != null)
+                try
+                {
+                    await cmd.ExecuteNonQueryAsync($@"DROP TABLE IF EXISTS ""{m_restoreordertable}""", token)
+                        .ConfigureAwait(false);
+                }
+                catch (Exception ex) { Logging.Log.WriteWarningMessage(LOGTAG, "CleanupError", ex, "Cleanup error: {0}", ex.Message); }
+                finally { m_restoreordertable = null; }
 
             if (m_tempblocktable != null)
                 try

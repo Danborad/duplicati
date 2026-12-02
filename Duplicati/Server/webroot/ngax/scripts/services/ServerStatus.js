@@ -20,6 +20,8 @@ backupApp.service('ServerStatus', function ($rootScope, $timeout, AppService, Ap
         failedAuthAttempts: 0,
         lastPgEvent: null,
         updaterState: 'waiting',
+        updateCheckError: null,
+        updateCheckFinished: null,
         updateDownloadLink: null,
         updatedVersion: null,
         updateDownloadProgress: 0,
@@ -33,7 +35,9 @@ backupApp.service('ServerStatus', function ($rootScope, $timeout, AppService, Ap
 
     function reloadTexts() {
         self.progress_state_text = {
+            'Starting_Operation': gettextCatalog.getString('Starting operation …'),
             'Backup_Begin': gettextCatalog.getString('Starting backup …'),
+            'Backup_VerifyDatabase': gettextCatalog.getString('Verifying local database …'),
             'Backup_PreBackupVerify': gettextCatalog.getString('Verifying backend data …'),
             'Backup_PostBackupTest': gettextCatalog.getString('Verifying remote data …'),
             'Backup_PreviousBackupFinalize': gettextCatalog.getString('Completing previous backup …'),
@@ -42,10 +46,12 @@ backupApp.service('ServerStatus', function ($rootScope, $timeout, AppService, Ap
             'Backup_WaitForUpload': gettextCatalog.getString('Waiting for upload to finish …'),
             'Backup_Delete': gettextCatalog.getString('Deleting unwanted files …'),
             'Backup_Compact': gettextCatalog.getString('Compacting remote data …'),
+            'Backup_Lock': gettextCatalog.getString('Locking remote data …'),
             'Backup_VerificationUpload': gettextCatalog.getString('Uploading verification file …'),
             'Backup_PostBackupVerify': gettextCatalog.getString('Verifying backend data …'),
             'Backup_Complete': gettextCatalog.getString('Backup complete!'),
             'Backup_RemoteSynchronization': gettextCatalog.getString('Synchronizing secondary destination …'),
+            'Backup_PostBackupRestoreTest': gettextCatalog.getString('Testing restore of backup …'),
             'Restore_Begin': gettextCatalog.getString('Starting restore …'),
             'Restore_RecreateDatabase': gettextCatalog.getString('Rebuilding local database …'),
             'Restore_PreRestoreVerify': gettextCatalog.getString('Verifying remote data …'),
@@ -56,19 +62,33 @@ backupApp.service('ServerStatus', function ($rootScope, $timeout, AppService, Ap
             'Restore_PatchWithLocalBlocks': gettextCatalog.getString('Patching files with local blocks …'),
             'Restore_DownloadingRemoteFiles': gettextCatalog.getString('Downloading files …'),
             'Restore_PostRestoreVerify': gettextCatalog.getString('Verifying restored files …'),
+            'Restore_Finalize': gettextCatalog.getString('Finalizing restore …'),
             'Restore_Complete': gettextCatalog.getString('Restore complete!'),
+            'RestoreTest_Begin': gettextCatalog.getString('Starting restore test …'),
+            'RestoreTest_RecreateDatabase': gettextCatalog.getString('Rebuilding temporary database …'),
+            'RestoreTest_SelectSample': gettextCatalog.getString('Selecting files to test …'),
+            'RestoreTest_Restore': gettextCatalog.getString('Restoring sample files …'),
+            'RestoreTest_Verify': gettextCatalog.getString('Verifying restored files …'),
+            'RestoreTest_CompareSource': gettextCatalog.getString('Comparing restored files with source …'),
+            'RestoreTest_Cleanup': gettextCatalog.getString('Cleaning up restore test …'),
+            'RestoreTest_Complete': gettextCatalog.getString('Restore test complete!'),
+            'Sync_Begin': gettextCatalog.getString('Starting sync …'),
+            'Sync_CountingFiles': gettextCatalog.getString('Counting files to sync …'),
+            'Sync_ProcessingFiles': gettextCatalog.getString('Processing files to sync …'),
+            'Sync_WaitForUpload': gettextCatalog.getString('Waiting for upload to finish …'),
+            'Sync_Complete': gettextCatalog.getString('Sync complete!'),
             'Recreate_Running': gettextCatalog.getString('Recreating database …'),
+            'ReadLockInfo_Running': gettextCatalog.getString('Reading lock info …'),
             'Vacuum_Running': gettextCatalog.getString('Vacuuming database …'),
-            'Repair_Running': gettextCatalog.getString('Repairing database …'),
             'Verify_Running': gettextCatalog.getString('Verifying files …'),
             'BugReport_Running': gettextCatalog.getString('Creating bug report …'),
             'RunScript_Running': gettextCatalog.getString('Running script …'),
             'Delete_Listing': gettextCatalog.getString('Listing remote files …'),
             'Delete_Deleting': gettextCatalog.getString('Deleting remote files …'),
-            'PurgeFiles_Begin,': gettextCatalog.getString('Listing remote files for purge …'),
-            'PurgeFiles_Process,': gettextCatalog.getString('Purging files …'),
-            'PurgeFiles_Compact,': gettextCatalog.getString('Compacting remote data …'),
-            'PurgeFiles_Complete,': gettextCatalog.getString('Purging files complete!'),
+            'PurgeFiles_Begin': gettextCatalog.getString('Listing remote files for purge …'),
+            'PurgeFiles_Process': gettextCatalog.getString('Purging files …'),
+            'PurgeFiles_Compact': gettextCatalog.getString('Compacting remote data …'),
+            'PurgeFiles_Complete': gettextCatalog.getString('Purging files complete!'),
             'Error': gettextCatalog.getString('Error!')
         };
     };
@@ -269,6 +289,8 @@ backupApp.service('ServerStatus', function ($rootScope, $timeout, AppService, Ap
             notifyIfChanged(response.data, 'ProgramState', 'programState') |
             notifyIfChanged(response.data, 'EstimatedPauseEnd', 'estimatedPauseEnd') |
             notifyIfChanged(response.data, 'UpdaterState', 'updaterState') |
+            notifyIfChanged(response.data, 'UpdateCheckError', 'updateCheckError') |
+            notifyIfChanged(response.data, 'UpdateCheckFinished', 'updateCheckFinished') |
             notifyIfChanged(response.data, 'UpdateDownloadLink', 'updateDownloadLink') |
             notifyIfChanged(response.data, 'UpdatedVersion', 'updatedVersion') |
             notifyIfChanged(response.data, 'UpdateDownloadProgress', 'updateDownloadProgress');

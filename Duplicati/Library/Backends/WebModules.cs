@@ -75,6 +75,8 @@ public static class WebModules
         new Storj.StorjConfig(),
         new Duplicati.ListBackupsModule(),
         new Filen.GetApiKeyModule(),
+        new SourceProvider.DiskImage.WebModule(),
+        new SourceProvider.Builtin.PostgreSQL.PostgreSQLWebModule(),
     }
     .Concat(ProprietaryWebModules.Value)
     .WhereNotNull()

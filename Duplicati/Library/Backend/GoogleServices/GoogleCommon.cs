@@ -239,10 +239,11 @@ namespace Duplicati.Library.Backend.GoogleServices
         /// <param name="stream">The stream with content data to upload.</param>
         /// <param name="shortTimeout">The short request timeout.</param>
         /// <param name="readWriteTimeout">The read write timeout.</param>
+        /// <param name="uploadCompletionTimeout">The time an upload has to complete after the last byte has been read.</param>
         /// <param name="method">The HTTP Method.</param>
         /// <typeparam name="TRequest">The type of data to upload as metadata.</typeparam>
         /// <typeparam name="TResponse">The type of data returned from the upload.</typeparam>
-        public static async Task<TResponse> ChunkedUploadWithResumeAsync<TRequest, TResponse>(JsonWebHelperHttpClient oauth, TRequest requestdata, string url, Stream stream, TimeSpan shortTimeout, TimeSpan readWriteTimeout, CancellationToken cancelToken, HttpMethod method)
+        public static async Task<TResponse> ChunkedUploadWithResumeAsync<TRequest, TResponse>(JsonWebHelperHttpClient oauth, TRequest requestdata, string url, Stream stream, TimeSpan shortTimeout, TimeSpan readWriteTimeout, TimeSpan uploadCompletionTimeout, CancellationToken cancelToken, HttpMethod method)
             where TRequest : class
             where TResponse : class
         {
@@ -264,7 +265,7 @@ namespace Duplicati.Library.Backend.GoogleServices
             if (string.IsNullOrWhiteSpace(uploaduri))
                 throw new Exception("Failed to start upload session");
 
-            return await ChunkedUploadAsync<TResponse>(oauth, uploaduri, stream, shortTimeout, readWriteTimeout, cancelToken).ConfigureAwait(false);
+            return await ChunkedUploadAsync<TResponse>(oauth, uploaduri, stream, shortTimeout, readWriteTimeout, uploadCompletionTimeout, cancelToken).ConfigureAwait(false);
         }
 
         /// <summary>
@@ -276,13 +277,21 @@ namespace Duplicati.Library.Backend.GoogleServices
         /// <param name="stream">The stream with data to upload.</param>
         /// <param name="shortTimeout">The short request timeout.</param>
         /// <param name="readWriteTimeout">The read write timeout.</param>
+        /// <param name="uploadCompletionTimeout">The time an upload has to complete after the last byte has been read.</param>
         /// <typeparam name="T">The type of data in the response.</typeparam>
-        private static async Task<T> ChunkedUploadAsync<T>(JsonWebHelperHttpClient oauth, string uploaduri, Stream stream, TimeSpan shortTimeout, TimeSpan readWriteTimeout, CancellationToken cancelToken)
+        private static async Task<T> ChunkedUploadAsync<T>(JsonWebHelperHttpClient oauth, string uploaduri, Stream stream, TimeSpan shortTimeout, TimeSpan readWriteTimeout, TimeSpan uploadCompletionTimeout, CancellationToken cancelToken)
             where T : class
         {
             var queryRange = false;
             var retries = 0;
             var offset = 0L;
+
+            // The server may take only a part of a chunk, and a failed chunk is resumed from the bytes the server has,
+            // so the upload can go back within the last chunk. A stream that cannot seek is read into a buffer,
+            // which holds the bytes from the offset to the position of the stream.
+            var buffer = stream.CanSeek ? null : new byte[UPLOAD_CHUNK_SIZE];
+            var bufferStart = 0L;
+            var bufferLength = 0;
 
             // Repeatedly try uploading until all retries are done
             while (true)
@@ -298,26 +307,56 @@ namespace Duplicati.Library.Backend.GoogleServices
                             return re;
                     }
 
-                    //Seek into the right place
-                    if (stream.Position != offset)
-                        stream.Position = offset;
+                    var chunkSize = Math.Min(UPLOAD_CHUNK_SIZE, stream.Length - offset);
+                    Stream ls;
+                    if (buffer == null)
+                    {
+                        //Seek into the right place
+                        if (stream.Position != offset)
+                            stream.Position = offset;
+
+                        ls = new ReadLimitLengthStream(stream, offset, chunkSize);
+                    }
+                    else
+                    {
+                        // The bytes before the offset are on the server, and the bytes after the buffer are still in the stream
+                        if (offset < bufferStart || offset > bufferStart + bufferLength)
+                            throw new InvalidOperationException(string.Format("Cannot resume the upload at byte {0}, as the stream cannot seek and only bytes {1} to {2} are kept", offset, bufferStart, bufferStart + bufferLength));
+
+                        var kept = (int)(bufferStart + bufferLength - offset);
+                        Buffer.BlockCopy(buffer, bufferLength - kept, buffer, 0, kept);
+                        bufferStart = offset;
+                        bufferLength = kept;
+
+                        while (bufferLength < chunkSize)
+                        {
+                            var read = await stream.ReadAsync(buffer.AsMemory(bufferLength, (int)chunkSize - bufferLength), cancelToken).ConfigureAwait(false);
+                            if (read == 0)
+                                throw new InvalidDataException(string.Format("The stream ended at byte {0}, before its length of {1}", bufferStart + bufferLength, stream.Length));
+                            bufferLength += read;
+                        }
+
+                        ls = new MemoryStream(buffer, 0, (int)chunkSize, false);
+                    }
 
                     using var req = await oauth.CreateRequestAsync(uploaduri, HttpMethod.Put, cancelToken);
-
-                    var chunkSize = Math.Min(UPLOAD_CHUNK_SIZE, stream.Length - offset);
-                    using var ls = new ReadLimitLengthStream(stream, offset, chunkSize);
+                    using var _ls = ls;
                     // The chunk stream is used as the request body and is only read
                     // by the HTTP stack, so the read timeout must be observed here.
-                    using var ts = ls.ObserveReadTimeout(readWriteTimeout, false, TimeoutMode.Gap);
-                    req.Content = new StreamContent(ts);
-                    req.Content.Headers.ContentType = new MediaTypeHeaderValue("application/octet-stream");
-                    // An empty chunk has no valid byte range ("bytes 0--1/0" is malformed),
-                    // which happens when uploading a zero-byte file. The unsatisfied range
-                    // form is what the protocol expects for an empty stream.
-                    req.Content.Headers.Add("Content-Range", chunkSize == 0
-                        ? $"bytes */{stream.Length}"
-                        : $"bytes {offset}-{offset + chunkSize - 1}/{stream.Length}");
-                    using var resp = await oauth.GetResponseUncheckedAsync(req, HttpCompletionOption.ResponseContentRead, cancelToken).ConfigureAwait(false);
+                    HttpResponseMessage? chunkResponse = null;
+                    await Utility.Utility.WithUploadTimeout(ls, readWriteTimeout, uploadCompletionTimeout, cancelToken, async (ts, ct) =>
+                    {
+                        req.Content = new StreamContent(ts);
+                        req.Content.Headers.ContentType = new MediaTypeHeaderValue("application/octet-stream");
+                        // An empty chunk has no valid byte range ("bytes 0--1/0" is malformed),
+                        // which happens when uploading a zero-byte file. The unsatisfied range
+                        // form is what the protocol expects for an empty stream.
+                        req.Content.Headers.Add("Content-Range", chunkSize == 0
+                            ? $"bytes */{stream.Length}"
+                            : $"bytes {offset}-{offset + chunkSize - 1}/{stream.Length}");
+                        chunkResponse = await oauth.GetResponseUncheckedAsync(req, HttpCompletionOption.ResponseContentRead, ct).ConfigureAwait(false);
+                    }).ConfigureAwait(false);
+                    using var resp = chunkResponse!;
 
                     // Check the response
                     var code = (int)resp.StatusCode;

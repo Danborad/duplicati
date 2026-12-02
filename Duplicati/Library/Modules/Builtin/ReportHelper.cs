@@ -86,6 +86,10 @@ namespace Duplicati.Library.Modules.Builtin
         /// </summary>
         protected abstract string ResultFormatOptionName { get; }
         /// <summary>
+        /// Name of the option used to pick the bundled template that renders the result
+        /// </summary>
+        protected abstract string ResultTemplateOptionName { get; }
+        /// <summary>
         /// Name of the option used to specify extra data to include in the report
         /// </summary>
         protected abstract string ExtraDataOptionName { get; }
@@ -225,6 +229,15 @@ namespace Duplicati.Library.Modules.Builtin
         private IResultFormatSerializer m_resultFormatSerializer;
 
         /// <summary>
+        /// The bundled template picked with the template option or the template file given as body, or <c>null</c> to use the default template
+        /// </summary>
+        private TemplateFormatSerializer m_templateSerializer;
+        /// <summary>
+        /// Whether the picked template renders HTML
+        /// </summary>
+        private bool m_templateIsHtml;
+
+        /// <summary>
         /// True if paths are allowed in log messages
         /// </summary>
         private bool m_allowPathsInLogMessages;
@@ -253,6 +266,99 @@ namespace Duplicati.Library.Modules.Builtin
         /// are then escaped.
         /// </summary>
         protected virtual bool BodyIsHtml => false;
+
+        /// <summary>
+        /// Whether the picked template renders HTML, which makes the message HTML.
+        /// Such a template has HTML encoded its own values.
+        /// </summary>
+        protected bool TemplateIsHtml => m_templateIsHtml;
+
+        /// <summary>
+        /// The body that is only the result, which a template file given as body is rendered into
+        /// </summary>
+        private const string RESULT_ONLY_BODY = "%RESULT%";
+
+        /// <summary>
+        /// The extension of a Handlebars template file
+        /// </summary>
+        private const string TEMPLATE_FILE_EXTENSION = ".hbs";
+
+        /// <summary>
+        /// Adds how a template file is given with the body option to the description of that option
+        /// </summary>
+        /// <param name="description">The description of the body option.</param>
+        /// <returns>The description, followed by the use of a template file.</returns>
+        protected string WithTemplateDescription(string description)
+            => description + Environment.NewLine + Environment.NewLine
+                + Strings.ReportHelper.TemplateBodyLong(ResultFormatOptionName, ResultExportFormat.Template.ToString(), TEMPLATE_FILE_EXTENSION, ResultTemplateOptionName);
+
+        /// <summary>
+        /// The argument for the option that picks the bundled template, with the bundled templates as its values
+        /// </summary>
+        protected ICommandLineArgument ResultTemplateArgument
+            => new CommandLineArgument(
+                ResultTemplateOptionName,
+                CommandLineArgument.ArgumentType.Enumeration,
+                Strings.ReportHelper.ResultTemplateShort,
+                Strings.ReportHelper.ResultTemplateLong(ResultFormatOptionName, ResultExportFormat.Template.ToString(), BodyOptionName, TEMPLATE_FILE_EXTENSION),
+                TemplateFormatSerializer.DefaultTemplateName,
+                null,
+                TemplateFormatSerializer.GetAvailableTemplates().ToArray());
+
+        /// <summary>
+        /// Picks the template for the Template format: the template file the body names, or else the
+        /// bundled template picked with the template option. Without either, the default template is used.
+        /// </summary>
+        private void SelectTemplate()
+        {
+            SelectTemplateFromBody();
+            if (m_templateSerializer != null)
+                return;
+
+            m_options.TryGetValue(ResultTemplateOptionName, out var name);
+            name = name?.Trim();
+            if (string.IsNullOrEmpty(name))
+                return;
+
+            var bundled = TemplateFormatSerializer.GetAvailableTemplates()
+                .FirstOrDefault(x => string.Equals(x, name, StringComparison.OrdinalIgnoreCase));
+            if (bundled == null)
+            {
+                Logging.Log.WriteWarningMessage(LOGTAG, "ReportTemplateUnknown", null, "The template \"{0}\" is not a bundled template, using the default template", name);
+                return;
+            }
+
+            m_templateSerializer = new TemplateFormatSerializer(bundled, true);
+            m_templateIsHtml = m_templateSerializer.IsHtml;
+        }
+
+        /// <summary>
+        /// Picks the template when the body is the path to a template file. The body then becomes the
+        /// rendered template only. Any other body, such as one with <c>%RESULT%</c>, is left as it is.
+        /// </summary>
+        private void SelectTemplateFromBody()
+        {
+            var name = m_body?.Trim();
+            if (string.IsNullOrEmpty(name) || name.IndexOfAny(['\r', '\n', '%']) >= 0)
+                return;
+
+            if (!name.EndsWith(TEMPLATE_FILE_EXTENSION, StringComparison.OrdinalIgnoreCase))
+                return;
+
+            try
+            {
+                m_templateSerializer = TemplateFormatSerializer.FromFile(name);
+                m_templateIsHtml = m_templateSerializer.IsHtml;
+                m_body = RESULT_ONLY_BODY;
+            }
+            catch (Exception ex)
+            {
+                // The path of the file is not the report, and would be sent as it is
+                Logging.Log.WriteWarningMessage(LOGTAG, "ReportTemplateError", ex, "Unable to read the template file given as body, using the default template: {0}", ex.Message);
+                m_templateSerializer = null;
+                m_body = DEFAULT_BODY;
+            }
+        }
 
         /// <summary>
         /// Redacts the paths in a text put into a report, unless paths are allowed in log messages
@@ -352,6 +458,11 @@ namespace Duplicati.Library.Modules.Builtin
             else if (!Enum.TryParse(tmpResultFormat, true, out resultFormat))
                 resultFormat = DEFAULT_EXPORT_FORMAT;
 
+            m_templateSerializer = null;
+            m_templateIsHtml = false;
+            if (resultFormat == ResultExportFormat.Template)
+                SelectTemplate();
+
             m_resultFormatSerializer = GetSerializer(resultFormat);
 
             m_options.TryGetValue(LogLinesOptionName, out var loglinestr);
@@ -433,7 +544,9 @@ namespace Duplicati.Library.Modules.Builtin
         /// <returns>The serializer</returns>
         protected IResultFormatSerializer GetSerializer(ResultExportFormat format)
         {
-            var serializer = ResultFormatSerializerProvider.GetSerializer(format);
+            var serializer = format == ResultExportFormat.Template && m_templateSerializer != null
+                ? m_templateSerializer
+                : ResultFormatSerializerProvider.GetSerializer(format);
             return m_reducedReporting ? new ReducedResultFormatSerializer(serializer) : serializer;
         }
 
@@ -514,6 +627,63 @@ namespace Duplicati.Library.Modules.Builtin
         /// The destination type template key
         /// </summary>
         private const string UPDATE_CHANNEL = "update-channel";
+        /// <summary>
+        /// The operation start time template key
+        /// </summary>
+        private const string BEGINTIME = "BeginTime";
+        /// <summary>
+        /// The operation end time template key
+        /// </summary>
+        private const string ENDTIME = "EndTime";
+        /// <summary>
+        /// The operation duration template key
+        /// </summary>
+        private const string DURATION = "Duration";
+
+        /// <summary>
+        /// The format of the start and end times, in local time, the same as the default of the formatDate template helper
+        /// </summary>
+        private const string RESULT_TIME_FORMAT = "yyyy-MM-dd HH:mm:ss";
+
+        /// <summary>
+        /// The template keys taken from the result of the operation.
+        /// They are expanded after the options and extra parameters, so an option with the same name keeps its value.
+        /// </summary>
+        private static readonly IReadOnlyList<string> RESULT_TIME_TEMPLATE_KEYS = [BEGINTIME, ENDTIME, DURATION];
+
+        /// <summary>
+        /// Gets the value of a template key taken from the result of the operation
+        /// </summary>
+        /// <param name="name">The name of the template key</param>
+        /// <param name="result">The result of the operation</param>
+        /// <param name="value">The formatted value</param>
+        /// <returns><c>true</c> if the result has the value; <c>false</c> if the result is not an <see cref="IBasicResults"/></returns>
+        private static bool TryGetResultTimeValue(string name, object result, out string value)
+        {
+            value = "";
+            if (result is not IBasicResults basicResults)
+                return false;
+
+            static string FormatTime(DateTime time)
+                => time.Ticks == 0 ? "" : time.ToLocalTime().ToString(RESULT_TIME_FORMAT, System.Globalization.CultureInfo.InvariantCulture);
+
+            switch (name)
+            {
+                case BEGINTIME:
+                    value = FormatTime(basicResults.BeginTime);
+                    return true;
+                case ENDTIME:
+                    value = FormatTime(basicResults.EndTime);
+                    return true;
+                case DURATION:
+                    // Whole seconds, as "hh:mm:ss", or "d.hh:mm:ss" for a day or more
+                    var duration = basicResults.Duration;
+                    value = TimeSpan.FromSeconds(Math.Floor(duration.TotalSeconds)).ToString("c", System.Globalization.CultureInfo.InvariantCulture);
+                    return true;
+                default:
+                    return false;
+            }
+        }
 
         /// <summary>
         /// The list of regular template keys
@@ -646,6 +816,11 @@ namespace Duplicati.Library.Modules.Builtin
                     if (!extra.ContainsKey(key))
                         extra[key] = GetDefaultValue(key);
 
+                // Add the times of the operation, if found in the template and not set by an option
+                foreach (var key in RESULT_TIME_TEMPLATE_KEYS)
+                    if (!extra.ContainsKey(key) && input.IndexOf($"%{key}%", StringComparison.OrdinalIgnoreCase) >= 0 && TryGetResultTimeValue(key, result, out var timeValue))
+                        extra[key] = timeValue;
+
                 if (m_extraValues != null)
                     foreach (var v in m_extraValues)
                         extra[v.Key] = v.Value;
@@ -658,16 +833,30 @@ namespace Duplicati.Library.Modules.Builtin
                 // Each key is first replaced by a marker without '%', and the values are put in last,
                 // so a '%' in a value (a log line in the result, an option) is not expanded as a key
                 // by a later pass or removed as an unknown key
+                // A template that renders HTML makes the body HTML, as the body option of the module can
+                var htmlTemplate = resultFormatSerializer.Format == ResultExportFormat.Template && m_templateIsHtml;
+                var htmlBody = !subjectline && (BodyIsHtml || htmlTemplate);
+
                 var values = new List<string>();
+                string Store(string value)
+                {
+                    values.Add(value);
+                    return $"{VALUE_MARKER_START}{values.Count - 1}{VALUE_MARKER_END}";
+                }
+
                 string Mark(string value)
                 {
                     // Only the values are redacted: the text of the template is written by the user
                     value = RedactPathsUnlessAllowed(value ?? "");
-                    if (!subjectline && BodyIsHtml)
+                    if (htmlBody)
                         value = System.Net.WebUtility.HtmlEncode(value);
-                    values.Add(value);
-                    return $"{VALUE_MARKER_START}{values.Count - 1}{VALUE_MARKER_END}";
+                    return Store(value);
                 }
+
+                // A template that renders HTML has encoded its own values, and the slashes of its
+                // closing tags would be taken for paths, so the paths are found in the text it shows
+                string MarkHtml(string html)
+                    => Store(m_allowPathsInLogMessages ? html ?? "" : SensitiveDataFilter.RedactPathsInHtml(html ?? ""));
 
                 // Keys come from options and extra parameters, so they are matched literally
                 string Expand(string text, string key, Func<string> value)
@@ -690,7 +879,9 @@ namespace Duplicati.Library.Modules.Builtin
                     {
                         // Values go through an evaluator so a '$' in them is not read as a substitution
                         var serialized = resultFormatSerializer.Serialize(result, exception, LogLines, resultFormatSerializer.Format == ResultExportFormat.Template ? GetTemplateValues() : null);
-                        input = Expand(input, "RESULT", () => serialized);
+                        input = htmlTemplate
+                            ? Regex.Replace(input, "%RESULT%", _ => MarkHtml(serialized), RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)
+                            : Expand(input, "RESULT", () => serialized);
                     }
                 }
 
@@ -710,6 +901,12 @@ namespace Duplicati.Library.Modules.Builtin
                     foreach (var v in m_extraValues)
                         input = Expand(input, v.Key, () => v.Value);
 
+                // The times of the operation come last, so an option or extra parameter with the same name keeps its value.
+                // A result without times leaves the keys to be removed below, as before
+                foreach (var key in RESULT_TIME_TEMPLATE_KEYS)
+                    if (TryGetResultTimeValue(key, result, out var timeValue))
+                        input = Expand(input, key, () => timeValue);
+
                 // Remove any remaining template keys
                 input = Regex.Replace(input, "\\%[^\\%]+\\%", "");
 
@@ -726,7 +923,7 @@ namespace Duplicati.Library.Modules.Builtin
 
                 // The slashes of the closing tags in an HTML body would be taken for paths, so the paths are
                 // detected in the text the body shows, and in its attributes and comments
-                if (!subjectline && BodyIsHtml)
+                if (htmlBody)
                     return m_allowPathsInLogMessages ? expanded : SensitiveDataFilter.RedactPathsInHtml(expanded);
 
                 return RedactPathsUnlessAllowed(expanded);
@@ -782,14 +979,11 @@ namespace Duplicati.Library.Modules.Builtin
 
             m_parsedresultlevel = level.ToString();
 
-            if (isKnownOperation && operation == OperationMode.Backup)
+            if (!m_levels.Any(x => string.Equals(x, "all", StringComparison.OrdinalIgnoreCase)))
             {
-                if (!m_levels.Any(x => string.Equals(x, "all", StringComparison.OrdinalIgnoreCase)))
-                {
-                    //Check if this level should send mail
-                    if (!m_levels.Any(x => string.Equals(x, level.ToString(), StringComparison.OrdinalIgnoreCase)))
-                        return;
-                }
+                //Check if this level should send a report
+                if (!m_levels.Any(x => string.Equals(x, level.ToString(), StringComparison.OrdinalIgnoreCase)))
+                    return;
             }
 
             try

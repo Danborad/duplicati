@@ -44,6 +44,14 @@ namespace Duplicati.Library.Main.Operation
         private readonly Options m_options;
         private readonly RepairResults m_result;
 
+        /// <summary>
+        /// Creates the snapshot used to read source files that could not be opened directly
+        /// while recreating a dblock volume; follows the snapshot-policy and backupread-policy options.
+        /// Can be replaced by tests.
+        /// </summary>
+        internal static Func<IEnumerable<string>, Options, ISnapshotService> CreateSnapshotForLockedFiles =
+            (paths, options) => Common.SourceProviderFactory.GetFileSnapshotService(paths, [], options);
+
         public RepairHandler(Options options, RepairResults result)
         {
             m_options = options;
@@ -58,11 +66,8 @@ namespace Duplicati.Library.Main.Operation
             if (!File.Exists(m_options.Dbpath))
             {
                 await RunRepairLocalAsync(backendManager, filter).ConfigureAwait(false);
-                await RunRepairCommonAsync().ConfigureAwait(false);
-
-                // Optionally refresh lock information from the backend
-                if (m_options.RepairRefreshLockInfo)
-                    await RunRefreshLockInfoAsync(backendManager).ConfigureAwait(false);
+                await RunRepairCommonOnRecreatedDatabaseAsync().ConfigureAwait(false);
+                await RunRefreshLockInfoAfterRecreateAsync(backendManager).ConfigureAwait(false);
 
                 m_result.EndTime = DateTime.UtcNow;
                 return;
@@ -109,13 +114,27 @@ namespace Duplicati.Library.Main.Operation
                 }
 
                 await RunRepairLocalAsync(backendManager, filter).ConfigureAwait(false);
-                await RunRepairCommonAsync().ConfigureAwait(false);
+                await RunRepairCommonOnRecreatedDatabaseAsync().ConfigureAwait(false);
+                await RunRefreshLockInfoAfterRecreateAsync(backendManager).ConfigureAwait(false);
+
+                m_result.EndTime = DateTime.UtcNow;
+                return;
             }
             else
             {
-                await RunRepairCommonAsync().ConfigureAwait(false);
-                await RunRepairBrokenFilesetsAsync(backendManager).ConfigureAwait(false);
-                await RunRepairRemoteAsync(backendManager, m_result.TaskControl.ProgressToken).ConfigureAwait(false);
+                var databaseNeedsRepair = await RunRepairCommonAsync().ConfigureAwait(false);
+
+                // A real run repairs the database before it compares the database with the destination.
+                // A dry run leaves the database as it is, so that comparison would only report what the database repair fixes.
+                if (m_options.Dryrun && databaseNeedsRepair)
+                {
+                    Logging.Log.WriteDryrunMessage(LOGTAG, "SkippingRemoteRepair", "Would check the destination once the database is repaired");
+                }
+                else
+                {
+                    await RunRepairBrokenFilesetsAsync(backendManager).ConfigureAwait(false);
+                    await RunRepairRemoteAsync(backendManager, m_result.TaskControl.ProgressToken).ConfigureAwait(false);
+                }
             }
 
             // Optionally refresh lock information from the backend
@@ -124,6 +143,43 @@ namespace Duplicati.Library.Main.Operation
 
             m_result.EndTime = DateTime.UtcNow;
 
+        }
+
+        /// <summary>
+        /// Refreshes the lock information in the database that the recreate has just written, if asked to.
+        /// As with the database checks, a dry run has no recreated database left to refresh it in.
+        /// </summary>
+        /// <param name="backendManager">The backend manager</param>
+        /// <returns>A task that completes when the refresh is finished.</returns>
+        private async Task RunRefreshLockInfoAfterRecreateAsync(IBackendManager backendManager)
+        {
+            if (!m_options.RepairRefreshLockInfo)
+                return;
+
+            if (m_options.Dryrun)
+            {
+                Logging.Log.WriteDryrunMessage(LOGTAG, "SkippingLockRefreshOnRecreate", "Would refresh the lock information in the recreated database");
+                return;
+            }
+
+            await RunRefreshLockInfoAsync(backendManager).ConfigureAwait(false);
+        }
+
+        /// <summary>
+        /// Runs the common repair operations on the database that the recreate has just written.
+        /// A dry run recreates the database in a temporary file, which is gone by now, so there is nothing to run them on:
+        /// the database at the database path is either missing or the one a real run would set aside.
+        /// </summary>
+        /// <returns>A task that completes when the repair is finished.</returns>
+        private async Task RunRepairCommonOnRecreatedDatabaseAsync()
+        {
+            if (m_options.Dryrun)
+            {
+                Logging.Log.WriteDryrunMessage(LOGTAG, "SkippingCommonRepairOnRecreate", "Would check the recreated database for duplicate and missing entries");
+                return;
+            }
+
+            await RunRepairCommonAsync().ConfigureAwait(false);
         }
 
         public async Task RunRepairLocalAsync(IBackendManager backendManager, IFilter filter)
@@ -140,6 +196,30 @@ namespace Duplicati.Library.Main.Operation
                 await new RecreateDatabaseHandler(m_options, (RecreateDatabaseResults)m_result.RecreateDatabaseResults)
                     .RunAsync(m_options.Dryrun ? (string)f : m_options.Dbpath, backendManager, filter, filelistfilter, null)
                     .ConfigureAwait(false);
+
+                // A full recreate describes the whole destination, so report it as a backup does, for the
+                // server to show the versions that are there (a partial one for some versions does not)
+                if (!m_options.Dryrun && filelistfilter == null)
+                    await AnalyseRecreatedDestinationAsync(backendManager).ConfigureAwait(false);
+            }
+        }
+
+        /// <summary>
+        /// Analyses the list of remote files against the recreated database, without changing anything, to fill in the
+        /// backend statistics. A failure only leaves them out, as the recreate itself has completed.
+        /// </summary>
+        /// <param name="backendManager">The backend manager</param>
+        private async Task AnalyseRecreatedDestinationAsync(IBackendManager backendManager)
+        {
+            try
+            {
+                await using var db = await LocalRepairDatabase.CreateRepairDatabaseAsync(m_options.Dbpath, null, m_result.TaskControl.ProgressToken).ConfigureAwait(false);
+                await FilelistProcessor.RemoteListAnalysisAsync(backendManager, m_options, db, m_result.BackendWriter, null, null, FilelistProcessor.VerifyMode.VerifyOnly, m_result.TaskControl.ProgressToken).ConfigureAwait(false);
+                m_result.DestinationAnalysed = true;
+            }
+            catch (Exception ex) when (!m_result.TaskControl.ProgressToken.IsCancellationRequested)
+            {
+                Logging.Log.WriteInformationMessage(LOGTAG, "RecreatedDestinationNotAnalysed", "Could not analyse the destination after the recreate: {0}", ex.Message);
             }
         }
 
@@ -166,7 +246,7 @@ namespace Duplicati.Library.Main.Operation
                     throw new UserInformationException("The database was only partially recreated. This database may be incomplete and the repair process is not allowed to alter remote files as that could result in data loss.", "DatabaseIsPartiallyRecreated");
 
                 if (await db.RepairInProgressAsync(cancellationToken).ConfigureAwait(false))
-                    throw new UserInformationException("The database was attempted repaired, but the repair did not complete. This database may be incomplete and the repair process is not allowed to alter remote files as that could result in data loss.", "DatabaseIsInRepairState");
+                    throw new UserInformationException("The database was attempted repaired, but the repair did not complete. This database may be incomplete and the repair process is not allowed to alter remote files as that could result in data loss. To continue, delete the local database and run the repair again, which recreates the database from the remote files.", "DatabaseIsInRepairState");
 
                 // Ensure the database is consistent before we start fixing the remote
                 await db
@@ -178,6 +258,7 @@ namespace Duplicati.Library.Main.Operation
                     .GetLastIncompleteFilesetVolumeAsync(cancellationToken)
                     .ConfigureAwait(false);
                 var tp = await FilelistProcessor.RemoteListAnalysisAsync(backendManager, m_options, db, m_result.BackendWriter, [lastTempFilelist.Name], null, FilelistProcessor.VerifyMode.VerifyAndCleanForced, cancellationToken).ConfigureAwait(false);
+                m_result.DestinationAnalysed = true;
                 await db.Transaction
                     .CommitAsync("CommitRemoteListAnalysisTransaction", token: cancellationToken)
                     .ConfigureAwait(false);
@@ -331,7 +412,7 @@ namespace Duplicati.Library.Main.Operation
                                 {
                                     (var tf, var hash, var size) = await backendManager.GetWithInfoAsync(n.File.Name, null, n.File.Size, allowParityRepair: true, cancellationToken).ConfigureAwait(false);
                                     using (tf)
-                                    using (var ifr = new IndexVolumeReader(n.CompressionModule, tf, m_options, m_options.BlockhashSize))
+                                    using (var ifr = new IndexVolumeReader(n.CompressionModule, tf, m_options, m_options.BlockhashSize, n.File.Name))
                                     {
                                         foreach (var rv in ifr.Volumes)
                                         {
@@ -417,7 +498,6 @@ namespace Duplicati.Library.Main.Operation
                     if (!m_options.RebuildMissingDblockFiles && missingDblocks.Count() > 0)
                         throw new UserInformationException($"The backup storage destination is missing data files. You can either enable `--rebuild-missing-dblock-files` or run the purge-broken-files command to remove these files. The following files are missing: {string.Join(", ", missingDblocks.Select(x => x.Name))}", "MissingDblockFiles");
 
-                    var anyDlistUploads = false;
                     foreach (var (filesetId, timestamp, isfull) in missingRemoteFilesets)
                     {
                         if (!await m_result.TaskControl.ProgressRendevouzAsync().ConfigureAwait(false))
@@ -476,16 +556,6 @@ namespace Duplicati.Library.Main.Operation
                         await backendManager.PutAsync(fsw, null, null, true, () => backendManager.FlushPendingMessagesAsync(db, cancellationToken), cancellationToken).ConfigureAwait(false);
                     }
 
-                    if (anyDlistUploads)
-                    {
-                        await backendManager.WaitForEmptyAsync(db, cancellationToken).ConfigureAwait(false);
-                        await backendManager.FlushPendingMessagesAsync(db, cancellationToken).ConfigureAwait(false);
-                        if (!m_options.Dryrun)
-                            await db.Transaction
-                                .CommitAsync("CommitFilesetTransaction", token: cancellationToken)
-                                .ConfigureAwait(false);
-                    }
-
                     foreach (var volumename in missingLocalFilesets)
                     {
                         var remoteVolume = await db
@@ -494,7 +564,7 @@ namespace Duplicati.Library.Main.Operation
                         using var tmpfile = await backendManager.GetAsync(remoteVolume.Name, remoteVolume.Hash, remoteVolume.Size, allowParityRepair: true, cancellationToken).ConfigureAwait(false);
                         var parsed = VolumeBase.ParseFilename(remoteVolume.Name);
                         using var stream = new FileStream(tmpfile, FileMode.Open, FileAccess.Read, FileShare.Read);
-                        using var compressor = DynamicLoader.CompressionLoader.GetModule(parsed.CompressionModule, stream, ArchiveMode.Read, m_options.RawOptions);
+                        using var compressor = DynamicLoader.CompressionLoader.GetReader(parsed.CompressionModule, stream, m_options.RawOptions, remoteVolume.Name);
                         await using var recreatedb = await LocalRecreateDatabase.CreateAsync(db, m_options, null, cancellationToken).ConfigureAwait(false);
                         if (compressor == null)
                             throw new UserInformationException(Strings.Common.CompressionModuleNotLoaded(parsed.CompressionModule, remoteVolume.Name), "FailedToLoadCompressionModule");
@@ -1190,6 +1260,45 @@ namespace Duplicati.Library.Main.Operation
                 .ConfigureAwait(false);
             var recoveredSourceBlocks = 0L;
 
+            // Reads a block from the opened source file, and adds it to the new volume if it matches.
+            // Returns true if the block was found in the file.
+            async Task<bool> RecoverSourceBlockAsync(Stream f, LocalRepairDatabase.BlockWithSourceData block)
+            {
+                var size = (int)block.Size;
+                f.Position = block.Offset;
+
+                var buffer = new byte[m_options.Blocksize];
+                if (size != Library.Utility.Utility.ForceStreamRead(f, buffer, size))
+                {
+                    Logging.Log.WriteVerboseMessage(LOGTAG, "FileLengthMismatch", null, "Block length mismatch on {0}, expected {1} but got {2}", block.File, size, f.Length);
+                    return false;
+                }
+
+                using var blockhasher = HashFactory.CreateHasher(m_options.BlockHashAlgorithm);
+                var newhash = Convert.ToBase64String(blockhasher.ComputeHash(buffer, 0, size));
+                if (newhash != block.Hash)
+                {
+                    Logging.Log.WriteVerboseMessage(LOGTAG, "FileHashMismatch", null, "Block hash mismatch on {0}, expected {1} but got {2}", block.File, block.Hash, newhash);
+                    return false;
+                }
+
+                if (await mbl.SetBlockRestoredAsync(block.Hash, block.Size, pendingVolume.VolumeID, cancellationToken).ConfigureAwait(false))
+                {
+                    recoveredSourceBlocks++;
+                    await pendingVolume
+                        .AddBlockAsync(block.Hash, buffer, 0, size, CompressionHint.Default, cancellationToken)
+                        .ConfigureAwait(false);
+                }
+
+                return true;
+            }
+
+            // Files that cannot be opened directly (e.g. locked by another process)
+            // are retried through a snapshot, if snapshots or backup-read are enabled
+            var retryLockedFiles = m_options.SnapShotStrategy != Options.OptimizationStrategy.Off
+                || m_options.BackupReadStrategy != Options.OptimizationStrategy.Off;
+            var lockedBlocks = new List<LocalRepairDatabase.BlockWithSourceData>();
+
             // First we grab all known blocks from local files
             string lastRestoredHash = null;
             long lastRestoredSize = -1;
@@ -1197,8 +1306,6 @@ namespace Duplicati.Library.Main.Operation
             {
                 if (block.Hash == lastRestoredHash && block.Size == lastRestoredSize)
                     continue;
-
-                var size = (int)block.Size;
 
                 try
                 {
@@ -1208,38 +1315,80 @@ namespace Duplicati.Library.Main.Operation
                         continue;
                     }
 
-                    using var f = File.OpenRead(block.File);
-                    f.Position = block.Offset;
-
-                    var buffer = new byte[m_options.Blocksize];
-                    if (size != Library.Utility.Utility.ForceStreamRead(f, buffer, size))
+                    Stream f;
+                    try
                     {
-                        Logging.Log.WriteVerboseMessage(LOGTAG, "FileLengthMismatch", null, "Block length mismatch on {0}, expected {1} but got {2}", block.File, size, f.Length);
+                        f = File.OpenRead(block.File);
+                    }
+                    catch (Exception ex) when (retryLockedFiles && ex is IOException or UnauthorizedAccessException && ex is not FileNotFoundException && ex is not DirectoryNotFoundException)
+                    {
+                        Logging.Log.WriteVerboseMessage(LOGTAG, "FileAccessRetryWithSnapshot", ex, "Failed to open {0}, will retry through a snapshot", block.File);
+                        lockedBlocks.Add(block);
                         continue;
                     }
 
-                    using var blockhasher = HashFactory.CreateHasher(m_options.BlockHashAlgorithm);
-                    var newhash = Convert.ToBase64String(blockhasher.ComputeHash(buffer, 0, size));
-                    if (newhash != block.Hash)
+                    using (f)
                     {
-                        Logging.Log.WriteVerboseMessage(LOGTAG, "FileHashMismatch", null, "Block hash mismatch on {0}, expected {1} but got {2}", block.File, block.Hash, newhash);
-                        continue;
-                    }
-
-                    // Found it, no need to look again
-                    lastRestoredHash = block.Hash;
-                    lastRestoredSize = block.Size;
-                    if (await mbl.SetBlockRestoredAsync(block.Hash, block.Size, pendingVolume.VolumeID, cancellationToken).ConfigureAwait(false))
-                    {
-                        recoveredSourceBlocks++;
-                        await pendingVolume
-                            .AddBlockAsync(block.Hash, buffer, 0, size, CompressionHint.Default, cancellationToken)
-                            .ConfigureAwait(false);
+                        if (await RecoverSourceBlockAsync(f, block).ConfigureAwait(false))
+                        {
+                            // Found it, no need to look again
+                            lastRestoredHash = block.Hash;
+                            lastRestoredSize = block.Size;
+                            if (lockedBlocks.Count > 0)
+                                lockedBlocks.RemoveAll(x => x.Hash == block.Hash && x.Size == block.Size);
+                        }
                     }
                 }
                 catch (Exception ex)
                 {
                     Logging.Log.WriteErrorMessage(LOGTAG, "FileAccessError", ex, "Failed to access file: {0}", block.File);
+                }
+            }
+
+            // Retry the blocks from files that could not be opened, reading them through a snapshot
+            if (lockedBlocks.Count > 0)
+            {
+                ISnapshotService snapshot = null;
+                try
+                {
+                    snapshot = CreateSnapshotForLockedFiles(lockedBlocks.Select(x => x.File).Distinct(StringComparer.Ordinal).ToList(), m_options);
+                }
+                catch (Exception ex)
+                {
+                    Logging.Log.WriteWarningMessage(LOGTAG, "SnapshotFailed", ex, "Failed to create a snapshot for reading locked files");
+                }
+
+                if (snapshot == null)
+                {
+                    foreach (var file in lockedBlocks.Select(x => x.File).Distinct(StringComparer.Ordinal))
+                        Logging.Log.WriteErrorMessage(LOGTAG, "FileAccessError", null, "Failed to access file: {0}", file);
+                }
+                else
+                {
+                    using (snapshot)
+                    {
+                        lastRestoredHash = null;
+                        lastRestoredSize = -1;
+                        foreach (var block in lockedBlocks)
+                        {
+                            if (block.Hash == lastRestoredHash && block.Size == lastRestoredSize)
+                                continue;
+
+                            try
+                            {
+                                using var f = snapshot.OpenRead(block.File);
+                                if (await RecoverSourceBlockAsync(f, block).ConfigureAwait(false))
+                                {
+                                    lastRestoredHash = block.Hash;
+                                    lastRestoredSize = block.Size;
+                                }
+                            }
+                            catch (Exception ex)
+                            {
+                                Logging.Log.WriteErrorMessage(LOGTAG, "FileAccessError", ex, "Failed to access file: {0}", block.File);
+                            }
+                        }
+                    }
                 }
             }
 
@@ -1355,7 +1504,7 @@ namespace Duplicati.Library.Main.Operation
                     {
                         var buffer = new byte[m_options.Blocksize];
                         using (tmpfile)
-                        using (var f = new BlockVolumeReader(RestoreHandler.GetCompressionModule(name), tmpfile, m_options))
+                        using (var f = new BlockVolumeReader(RestoreHandler.GetCompressionModule(name), tmpfile, m_options, name))
                             foreach (var b in f.Blocks)
                                 if (await mbl.SetBlockRestoredAsync(b.Key, b.Value, pendingVolume.VolumeID, cancellationToken).ConfigureAwait(false))
                                     if (f.ReadBlock(b.Key, buffer) == b.Value)
@@ -1463,7 +1612,7 @@ namespace Duplicati.Library.Main.Operation
                 var parsed = VolumeBase.ParseFilename(volume.Name);
                 using var tmpfile = await backendManager.GetAsync(volume.Name, volume.Hash, volume.Size, allowParityRepair: true, CancellationToken.None).ConfigureAwait(false);
                 using var stream = new FileStream(tmpfile, FileMode.Open, FileAccess.Read, FileShare.Read);
-                using var compressor = DynamicLoader.CompressionLoader.GetModule(parsed.CompressionModule, stream, ArchiveMode.Read, m_options.RawOptions);
+                using var compressor = DynamicLoader.CompressionLoader.GetReader(parsed.CompressionModule, stream, m_options.RawOptions, volume.Name);
                 if (compressor == null)
                     throw new UserInformationException(Strings.Common.CompressionModuleNotLoaded(parsed.CompressionModule, volume.Name), "FailedToLoadCompressionModule");
 
@@ -1487,9 +1636,9 @@ namespace Duplicati.Library.Main.Operation
         /// Runs the common repair operations on the database, such as fixing duplicate entries and missing blocklist hashes.
         /// This method does not require any remote access and can be run without a backend manager.
         /// </summary>
-        /// <returns>A task that completes when the repair is finished.</returns>
+        /// <returns><c>true</c> if the database had something to repair; in a dry run, it is still there.</returns>
         /// <exception cref="UserInformationException">If the database file does not exist.</exception>
-        public async Task RunRepairCommonAsync()
+        public async Task<bool> RunRepairCommonAsync()
         {
             if (!File.Exists(m_options.Dbpath))
                 throw new UserInformationException(string.Format("Database file does not exist: {0}", m_options.Dbpath), "DatabaseDoesNotExist");
@@ -1510,21 +1659,24 @@ namespace Duplicati.Library.Main.Operation
             // legitimate, and it is identified by hash as well as by length.
             var emptyFileHash = Utility.CalculateEmptyFileHash(m_options);
 
-            await db
+            var needsRepair = false;
+            needsRepair |= await db
                 .FixOrphanBlocksetEntriesAsync(m_options.Dryrun, m_result.TaskControl.ProgressToken)
-                .ConfigureAwait(false);
-            await db
+                .ConfigureAwait(false) > 0;
+            needsRepair |= await db
                 .FixEmptyBlocksetWithBlocksAsync(emptyFileHash, m_options.Dryrun, m_result.TaskControl.ProgressToken)
-                .ConfigureAwait(false);
+                .ConfigureAwait(false) > 0;
+            needsRepair |= await db
+                .FixUnusedBlocksetsWithoutBlocksAsync(m_options.Dryrun, m_result.TaskControl.ProgressToken)
+                .ConfigureAwait(false) > 0;
 
-            await db.FixDuplicateMetahashAsync(m_result.TaskControl.ProgressToken).ConfigureAwait(false);
-            await db.FixDuplicateFileentriesAsync(m_result.TaskControl.ProgressToken).ConfigureAwait(false);
-            await db.FixDuplicatePathsInFilesetsAsync(m_result.TaskControl.ProgressToken).ConfigureAwait(false);
-            await db
-                .FixDuplicateBlocklistHashesAsync(m_options.Blocksize, m_options.BlockhashSize, m_result.TaskControl.ProgressToken)
+            needsRepair |= await db.FixDuplicateMetahashAsync(m_options.Dryrun, m_result.TaskControl.ProgressToken).ConfigureAwait(false);
+            needsRepair |= await db.FixDuplicatePathsInFilesetsAsync(m_options.Dryrun, m_result.TaskControl.ProgressToken).ConfigureAwait(false);
+            needsRepair |= await db
+                .FixDuplicateBlocklistHashesAsync(m_options.Blocksize, m_options.BlockhashSize, m_options.Dryrun, m_result.TaskControl.ProgressToken)
                 .ConfigureAwait(false);
-            await db
-                .FixMissingBlocklistHashesAsync(m_options.BlockHashAlgorithm, m_options.Blocksize, m_result.TaskControl.ProgressToken)
+            needsRepair |= await db
+                .FixMissingBlocklistHashesAsync(m_options.BlockHashAlgorithm, m_options.Blocksize, m_options.Dryrun, m_result.TaskControl.ProgressToken)
                 .ConfigureAwait(false);
             await ReportEmptyMetadatasetsAsync(db).ConfigureAwait(false);
 
@@ -1532,6 +1684,8 @@ namespace Duplicati.Library.Main.Operation
             await db
                 .ReportBlocksetLengthMismatchesAsync(emptyFileHash, m_result.TaskControl.ProgressToken)
                 .ConfigureAwait(false);
+
+            return needsRepair;
         }
 
         /// <summary>
@@ -1569,7 +1723,7 @@ namespace Duplicati.Library.Main.Operation
         /// <returns>A task that completes when the operation is finished.</returns>
         private async Task RunRefreshLockInfoAsync(IBackendManager backendManager)
         {
-            if (!backendManager.SupportsObjectLocking)
+            if (!await backendManager.SupportsObjectLockingAsync(m_result.TaskControl.ProgressToken).ConfigureAwait(false))
             {
                 Logging.Log.WriteWarningMessage(LOGTAG, "RefreshLockInfoUnsupported", null, "Backend does not support object locking; lock information was not refreshed");
                 return;

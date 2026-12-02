@@ -66,6 +66,7 @@ namespace Duplicati.Library.Main.Operation.Backup
             bool excludeemptyfolders,
             Func<string, bool>? keepEmptyFolder,
             string[]? ignorenames,
+            string? exclusionFileName,
             HashSet<string> blacklistPaths,
             IEnumerable<string>? changedfilelist,
             ChangeList? changeList,
@@ -107,9 +108,12 @@ namespace Duplicati.Library.Main.Operation.Backup
             if (ignorenames != null && ignorenames.Length == 0)
                 ignorenames = null;
 
+            // The exclusion files in the folders are read as the folders are listed (#5934)
+            var exclusionFiles = string.IsNullOrWhiteSpace(exclusionFileName) ? null : new ExclusionFileTracker(sourceProvider, exclusionFileName);
+
             // Shared filter function with bound variables
             ValueTask<bool> FilterEntry(ISourceProviderEntry entry)
-                => SourceFileEntryFilterAsync(entry, blacklistPaths, hardlinkPolicy, symlinkPolicy, hardlinkmap, fileAttributeFilter, enumeratefilter, ignorenames, mixinqueue, disableBackupExclusionXattr, token);
+                => SourceFileEntryFilterAsync(entry, blacklistPaths, hardlinkPolicy, symlinkPolicy, hardlinkmap, fileAttributeFilter, enumeratefilter, ignorenames, exclusionFiles, mixinqueue, disableBackupExclusionXattr, token);
 
             // Prepare the work list
             IAsyncEnumerable<ISourceProviderEntry> worklist;
@@ -119,7 +123,7 @@ namespace Duplicati.Library.Main.Operation.Backup
             {
                 // Ancestor checks must not mark hardlinks as seen or queue symlinks for the enumeration
                 ValueTask<bool> CheckEntry(ISourceProviderEntry entry)
-                    => SourceFileEntryFilterAsync(entry, blacklistPaths, hardlinkPolicy, symlinkPolicy, new Dictionary<string, string>(), fileAttributeFilter, enumeratefilter, ignorenames, new Queue<ISourceProviderEntry>(), disableBackupExclusionXattr, token);
+                    => SourceFileEntryFilterAsync(entry, blacklistPaths, hardlinkPolicy, symlinkPolicy, new Dictionary<string, string>(), fileAttributeFilter, enumeratefilter, ignorenames, exclusionFiles, new Queue<ISourceProviderEntry>(), disableBackupExclusionXattr, token);
 
                 worklist = ExpandChangeListAsync(changeList, sourceProvider, FilterEntry, CheckEntry, examinedFolders!, token);
 
@@ -282,7 +286,7 @@ namespace Duplicati.Library.Main.Operation.Backup
 
             await foreach (var entry in folder.Enumerate(token).WithCancellation(token).ConfigureAwait(false))
             {
-                if (await SourceFileEntryFilterAsync(entry, blacklistPaths, hardlinkPolicy, symlinkPolicy, hardlinkmap, fileAttributeFilter, enumeratefilter, ignorenames, mixinqueue, disableBackupExclusionXattr, token).ConfigureAwait(false))
+                if (await SourceFileEntryFilterAsync(entry, blacklistPaths, hardlinkPolicy, symlinkPolicy, hardlinkmap, fileAttributeFilter, enumeratefilter, ignorenames, null, mixinqueue, disableBackupExclusionXattr, token).ConfigureAwait(false))
                     yield return entry;
 
                 // "Store" symlinks were enqueued by the filter instead of being yielded.
@@ -305,6 +309,7 @@ namespace Duplicati.Library.Main.Operation.Backup
             bool excludeemptyfolders,
             Func<string, bool>? keepEmptyFolder,
             string[]? ignorenames,
+            string? exclusionFileName,
             HashSet<string> blacklistPaths,
             IEnumerable<string>? changedfilelist,
             ChangeList? changeList,
@@ -333,7 +338,7 @@ namespace Duplicati.Library.Main.Operation.Backup
                 // disposed once the backup returns.
                 await Task.Run(async () =>
                 {
-                    var source = EnumerateAsync(sourceProvider, journalService, fileAttributeFilter, emitfilter, symlinkPolicy, hardlinkPolicy, disableBackupExclusionXattr, excludeemptyfolders, keepEmptyFolder, ignorenames, blacklistPaths, changedfilelist, changeList, token);
+                    var source = EnumerateAsync(sourceProvider, journalService, fileAttributeFilter, emitfilter, symlinkPolicy, hardlinkPolicy, disableBackupExclusionXattr, excludeemptyfolders, keepEmptyFolder, ignorenames, exclusionFileName, blacklistPaths, changedfilelist, changeList, token);
 
                     await foreach (var s in source.WithCancellation(token).ConfigureAwait(false))
                     {
@@ -501,15 +506,26 @@ namespace Duplicati.Library.Main.Operation.Backup
                         // only by casing
                         var known = new HashSet<string>(StringComparer.Ordinal);
 
+                        // The children of a sequential source can only be read in the order they are
+                        // yielded, so they are collected and pushed in reverse to pop in that order.
+                        // Every other source is pushed as it is yielded.
+                        var ordered = e is ISequentialSourceProviderEntry ? new List<ISourceProviderEntry>() : null;
+
                         // We only filter new items, as we assume the input is already filtered
                         await foreach (var r in e.Enumerate(cancellationToken).ConfigureAwait(false))
                             if (await filter(r).ConfigureAwait(false))
                             {
-                                if (known.Add(r.Path))
-                                    work.Push(r);
-                                else
+                                if (!known.Add(r.Path))
                                     Logging.Log.WriteWarningMessage(FILTER_LOGTAG, "DuplicatePath", null, "Duplicate path found: {0}", r.Path);
+                                else if (ordered != null)
+                                    ordered.Add(r);
+                                else
+                                    work.Push(r);
                             }
+
+                        if (ordered != null)
+                            for (var i = ordered.Count - 1; i >= 0; i--)
+                                work.Push(ordered[i]);
                     }
                     catch (Exception ex) when (ex is not OperationCanceledException)
                     {
@@ -525,7 +541,7 @@ namespace Duplicati.Library.Main.Operation.Backup
         /// </summary>
         /// <param name="emitfilter">The emit filter</param>
         /// <returns>The enumeration filter</returns>
-        private static Library.Utility.IFilter GetEnumerateFilter(Library.Utility.IFilter emitfilter)
+        internal static Library.Utility.IFilter GetEnumerateFilter(Library.Utility.IFilter emitfilter)
         {
             Library.Utility.FilterExpression.AnalyzeFilters(emitfilter, out var includes, out var excludes);
             if (includes && !excludes)
@@ -699,7 +715,7 @@ namespace Duplicati.Library.Main.Operation.Backup
             // A filter with throwaway state, so a decision here does not mark a hardlink as
             // seen or queue a symlink for the enumeration
             ValueTask<bool> Check(ISourceProviderEntry entry)
-                => SourceFileEntryFilterAsync(entry, blacklistPaths, hardlinkPolicy, symlinkPolicy, new Dictionary<string, string>(), fileAttributeFilter, enumeratefilter, ignorenames, new Queue<ISourceProviderEntry>(), disableBackupExclusionXattr, token);
+                => SourceFileEntryFilterAsync(entry, blacklistPaths, hardlinkPolicy, symlinkPolicy, new Dictionary<string, string>(), fileAttributeFilter, enumeratefilter, ignorenames, null, new Queue<ISourceProviderEntry>(), disableBackupExclusionXattr, token);
 
             // Path (as the file system compares names) -> spelling, whether the spelling is
             // in doubt, and whether the subtree must be rescanned
@@ -1163,12 +1179,11 @@ namespace Duplicati.Library.Main.Operation.Backup
                 return false;
             }
 
-            // Exclude special files. On Linux and macOS, IsBlockDevice is true for every entry
-            // that is not a regular file, a folder or a symlink: block and character devices,
-            // FIFOs and sockets.
+            // Exclude special files: on Linux and macOS, every entry that is not a regular file,
+            // a folder or a symlink, so block and character devices, FIFOs and sockets
             try
             {
-                if (entry.IsBlockDevice)
+                if (entry.IsSpecialFile)
                 {
                     Logging.Log.WriteVerboseMessage(FILTER_LOGTAG, "ExcludingSpecialFile", "Excluding special file (device, FIFO or socket): {0}", entry.Path);
                     return false;
@@ -1235,9 +1250,10 @@ namespace Duplicati.Library.Main.Operation.Backup
         /// <param name="fileAttributeFilter">The file attributes to exclude.</param>
         /// <param name="enumeratefilter">The enumerate filter.</param>
         /// <param name="ignorenames">The ignore names.</param>
+        /// <param name="exclusionFiles">The exclusion files read so far, or null if they are not used</param>
         /// <param name="mixinqueue">The mixin queue.</param>
         /// <returns>True if the path should be returned, false otherwise.</returns>
-        private static async ValueTask<bool> SourceFileEntryFilterAsync(ISourceProviderEntry entry, HashSet<string> blacklistPaths, Options.HardlinkStrategy hardlinkPolicy, Options.SymlinkStrategy symlinkPolicy, Dictionary<string, string> hardlinkmap, FileAttributes fileAttributeFilter, Duplicati.Library.Utility.IFilter enumeratefilter, string[]? ignorenames, Queue<ISourceProviderEntry> mixinqueue, bool disableBackupExclusionXattr, CancellationToken cancellationToken)
+        private static async ValueTask<bool> SourceFileEntryFilterAsync(ISourceProviderEntry entry, HashSet<string> blacklistPaths, Options.HardlinkStrategy hardlinkPolicy, Options.SymlinkStrategy symlinkPolicy, Dictionary<string, string> hardlinkmap, FileAttributes fileAttributeFilter, Duplicati.Library.Utility.IFilter enumeratefilter, string[]? ignorenames, ExclusionFileTracker? exclusionFiles, Queue<ISourceProviderEntry> mixinqueue, bool disableBackupExclusionXattr, CancellationToken cancellationToken)
         {
             // Do the course pre-filtering first
             if (!PreFilterSourceEntry(entry, blacklistPaths))
@@ -1245,7 +1261,11 @@ namespace Duplicati.Library.Main.Operation.Backup
 
             // Never exclude the root entries
             if (entry.IsRootEntry)
+            {
+                if (exclusionFiles != null && entry.IsFolder)
+                    await exclusionFiles.LoadAsync(entry, cancellationToken).ConfigureAwait(false);
                 return true;
+            }
 
             // If we have a hardlink strategy, obey it
             if (hardlinkPolicy != Options.HardlinkStrategy.All)
@@ -1301,6 +1321,19 @@ namespace Duplicati.Library.Main.Operation.Backup
                 }
             }
 
+            // Check the exclusion files of the folders above, and read the one in this folder
+            if (exclusionFiles != null)
+            {
+                if (exclusionFiles.IsExcluded(entry))
+                {
+                    Logging.Log.WriteVerboseMessage(FILTER_LOGTAG, "ExcludingPathFromExclusionFile", "Excluding path due to an exclusion file: {0}", entry.Path);
+                    return false;
+                }
+
+                if (entry.IsFolder)
+                    await exclusionFiles.LoadAsync(entry, cancellationToken).ConfigureAwait(false);
+            }
+
             // Setup some basic processing attributes
             var attributes = entry.IsFolder
                 ? FileAttributes.Directory
@@ -1314,6 +1347,8 @@ namespace Duplicati.Library.Main.Operation.Backup
             {
                 LogExceptionHelper.LogCommonWarning(ex, FILTER_LOGTAG, "PathProcessingErrorAttributes", entry.Path, "Failed to process path, using default attributes: {0}");
             }
+
+            attributes = AddHiddenForWslDotFile(entry.Path, attributes);
 
             // If we exclude files based on attributes, filter that
             if ((fileAttributeFilter & attributes) != 0)
@@ -1390,6 +1425,32 @@ namespace Duplicati.Library.Main.Operation.Backup
         /// Extended attribute prefix for files that should be excluded from backup.
         /// The "unix-ext:" prefix is added when reading the xattrs via the ISourceProviderEntry interface.
         /// </summary>
+        /// <summary>
+        /// The starts of the paths of the WSL file systems, as Windows sees them
+        /// </summary>
+        private static readonly string[] WslSharePrefixes = [@"\\wsl.localhost\", @"\\wsl$\"];
+
+        /// <summary>
+        /// Windows reports the files of a WSL file system without the hidden attribute, while Linux
+        /// treats a name that starts with a dot as hidden. Such a path is reported as hidden, so that
+        /// excluding hidden files also applies to it (issue #5590). The attributes that are stored
+        /// in the backup are not changed.
+        /// </summary>
+        /// <param name="path">The path of the entry</param>
+        /// <param name="attributes">The attributes Windows reports</param>
+        /// <returns>The attributes to filter on</returns>
+        internal static FileAttributes AddHiddenForWslDotFile(string path, FileAttributes attributes)
+        {
+            if (!WslSharePrefixes.Any(x => path.StartsWith(x, StringComparison.OrdinalIgnoreCase)))
+                return attributes;
+
+            var trimmed = path.TrimEnd('\\', '/');
+            var name = trimmed.Substring(trimmed.LastIndexOfAny(['\\', '/']) + 1);
+            return name.Length > 1 && name[0] == '.' && name != ".."
+                ? attributes | FileAttributes.Hidden
+                : attributes;
+        }
+
         internal static readonly ReadOnlySet<string> ExcludedBackupAttributes = new HashSet<string>(StringComparer.Ordinal)
         {
             // macOS common backup exclusion attributes

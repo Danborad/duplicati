@@ -991,9 +991,10 @@ namespace Duplicati.Library.Main.Database.Local
         /// <summary>
         /// Fixes duplicate metadata hashes in the database.
         /// </summary>
+        /// <param name="dryrun">If <c>true</c>, only report what would be repaired.</param>
         /// <param name="token">A cancellation token to cancel the operation.</param>
-        /// <returns>A task that when completed indicates that the repair has been attempted.</returns>
-        public async Task FixDuplicateMetahashAsync(CancellationToken token)
+        /// <returns><c>true</c> if there was something to repair.</returns>
+        public async Task<bool> FixDuplicateMetahashAsync(bool dryrun, CancellationToken token)
         {
             await using var cmd = m_connection.CreateCommand(m_rtr.Transaction);
 
@@ -1018,6 +1019,12 @@ namespace Duplicati.Library.Main.Database.Local
 
             if (x > 1)
             {
+                if (dryrun)
+                {
+                    Logging.Log.WriteDryrunMessage(LOGTAG, "DuplicateMetadataHashes", "Would repair duplicate metadatahashes");
+                    return true;
+                }
+
                 Logging.Log.WriteInformationMessage(LOGTAG, "DuplicateMetadataHashes", "Found duplicate metadatahashes, repairing");
 
                 var tablename = $"TmpFile-{Library.Utility.Utility.GetHexGuid()}";
@@ -1172,129 +1179,21 @@ namespace Duplicati.Library.Main.Database.Local
                 Logging.Log.WriteInformationMessage(LOGTAG, "DuplicateMetadataHashesFixed", "Duplicate metadatahashes repaired succesfully");
 
                 await m_rtr.CommitAsync(token: token).ConfigureAwait(false);
-            }
-        }
 
-        /// <summary>
-        /// Fixes duplicate file entries in the database.
-        /// </summary>
-        /// <param name="token">A cancellation token to cancel the operation.</param>
-        /// <returns>A task that when completed indicates that the repair has been attempted.</returns>
-        public async Task FixDuplicateFileentriesAsync(CancellationToken token)
-        {
-            await using var cmd = m_connection.CreateCommand(m_rtr.Transaction);
-
-            var sql_count = @"
-                SELECT COUNT(*)
-                FROM (
-                    SELECT
-                        ""PrefixID"",
-                        ""Path"",
-                        ""BlocksetID"",
-                        ""MetadataID"",
-                        COUNT(*) as ""Duplicates""
-                    FROM ""FileLookup""
-                    GROUP BY
-                        ""PrefixID"",
-                        ""Path"",
-                        ""BlocksetID"",
-                        ""MetadataID""
-                )
-                WHERE ""Duplicates"" > 1
-            ";
-
-            var x = await cmd.ExecuteScalarInt64Async(sql_count, 0, token)
-                .ConfigureAwait(false);
-
-            if (x > 0)
-            {
-                Logging.Log.WriteInformationMessage(LOGTAG, "DuplicateFileEntries", "Found duplicate file entries, repairing");
-
-                var sql = @"
-                    SELECT
-                        ""ID"",
-                        ""PrefixID"",
-                        ""Path"",
-                        ""BlocksetID"",
-                        ""MetadataID"",
-                        ""Entries""
-                    FROM (
-                        SELECT
-                            MIN(""ID"") AS ""ID"",
-                            ""PrefixID"",
-                            ""Path"",
-                            ""BlocksetID"",
-                            ""MetadataID"",
-                            COUNT(*) as ""Entries""
-                        FROM ""FileLookup""
-                        GROUP BY
-                            ""PrefixID"",
-                            ""Path"",
-                            ""BlocksetID"",
-                            ""MetadataID""
-                    )
-                    WHERE ""Entries"" > 1
-                    ORDER BY ""ID""
-                ";
-
-                await using (var c2 = m_connection.CreateCommand(m_rtr.Transaction))
-                {
-                    c2.SetCommandAndParameters(@"
-                        UPDATE ""FilesetEntry""
-                        SET ""FileID"" = @FileId
-                        WHERE ""FileID"" IN (
-                            SELECT ""ID""
-                            FROM ""FileLookup""
-                            WHERE
-                                ""PrefixID"" = @PrefixId
-                                AND ""Path"" = @Path
-                                AND ""BlocksetID"" = @BlocksetId
-                                AND ""MetadataID"" = @MetatadataId
-                        );
-                        DELETE FROM ""FileLookup""
-                        WHERE
-                            ""PrefixID"" = @PrefixId
-                            AND ""Path"" = @Path
-                            AND ""BlocksetID"" = @BlocksetId
-                            AND ""MetadataID"" = @MetadataId
-                            AND ""ID"" != @FileId
-                    ");
-
-                    cmd.SetCommandAndParameters(sql);
-
-                    await foreach (var rd in cmd.ExecuteReaderEnumerableAsync(token).ConfigureAwait(false))
-                    {
-                        await c2
-                            .SetParameterValue("@FileId", rd.GetValue(0))
-                            .SetParameterValue("@PrefixId", rd.GetValue(1))
-                            .SetParameterValue("@Path", rd.GetValue(2))
-                            .SetParameterValue("@BlocksetId", rd.GetValue(3))
-                            .SetParameterValue("@MetadataId", rd.GetValue(4))
-                            .ExecuteNonQueryAsync(true, token)
-                            .ConfigureAwait(false);
-                    }
-                }
-
-                x = await cmd.ExecuteScalarInt64Async(sql_count, 0, token)
-                    .ConfigureAwait(false);
-
-                if (x > 1)
-                    throw new Interface.UserInformationException("Repair failed, there are still duplicate file entries!", "DuplicateFilesRepairFailed");
-
-                Logging.Log.WriteInformationMessage(LOGTAG, "DuplicateFileEntriesFixed", "Duplicate file entries repaired succesfully");
-
-                await m_rtr.CommitAsync(token: token).ConfigureAwait(false);
+                return true;
             }
 
+            return false;
         }
 
         /// <summary>
         /// Fixes duplicate paths in filesets by removing duplicate entries,
         /// keeping the entry with the highest FileID (most recent).
         /// </summary>
+        /// <param name="dryrun">If <c>true</c>, only report what would be repaired.</param>
         /// <param name="token">A cancellation token to cancel the operation.</param>
-        /// <returns>A task that when completed indicates that the repair has been attempted.</returns>
-        public async Task FixDuplicatePathsInFilesetsAsync(CancellationToken token)
+        /// <returns><c>true</c> if there was something to repair.</returns>
+        public async Task<bool> FixDuplicatePathsInFilesetsAsync(bool dryrun, CancellationToken token)
         {
             await using var cmd = m_connection.CreateCommand(m_rtr.Transaction);
 
@@ -1317,6 +1216,12 @@ namespace Duplicati.Library.Main.Database.Local
 
             if (duplicateCount > 0)
             {
+                if (dryrun)
+                {
+                    Logging.Log.WriteDryrunMessage(LOGTAG, "DuplicatePathsInFilesets", "Would remove {0} duplicate paths across filesets", duplicateCount);
+                    return true;
+                }
+
                 Logging.Log.WriteInformationMessage(LOGTAG, "DuplicatePathsInFilesets",
                     "Found {0} duplicate paths across filesets, repairing", duplicateCount);
 
@@ -1346,7 +1251,11 @@ namespace Duplicati.Library.Main.Database.Local
                     "Removed {0} duplicate path entries from filesets", deletedCount);
 
                 await m_rtr.CommitAsync(token: token).ConfigureAwait(false);
+
+                return true;
             }
+
+            return false;
         }
 
         /// <summary>
@@ -1354,9 +1263,10 @@ namespace Duplicati.Library.Main.Database.Local
         /// </summary>
         /// <param name="blockhashalgorithm">The hash algorithm used for the blocklist hashes.</param>
         /// <param name="blocksize">The size of each block in bytes.</param>
+        /// <param name="dryrun">If <c>true</c>, only report what would be repaired.</param>
         /// <param name="token">A cancellation token to cancel the operation.</param>
-        /// <returns>A task that when completed indicates that the repair has been attempted.</returns>
-        public async Task FixMissingBlocklistHashesAsync(string blockhashalgorithm, long blocksize, CancellationToken token)
+        /// <returns><c>true</c> if there was something to repair.</returns>
+        public async Task<bool> FixMissingBlocklistHashesAsync(string blockhashalgorithm, long blocksize, bool dryrun, CancellationToken token)
         {
             var blocklistbuffer = new byte[blocksize];
 
@@ -1408,6 +1318,12 @@ namespace Duplicati.Library.Main.Database.Local
 
             if (itemswithnoblocklisthash != 0)
             {
+                if (dryrun)
+                {
+                    Logging.Log.WriteDryrunMessage(LOGTAG, "MissingBlocklistHashes", "Would repair {0} missing blocklisthash entries", itemswithnoblocklisthash);
+                    return true;
+                }
+
                 Logging.Log.WriteInformationMessage(LOGTAG, "MissingBlocklistHashes", "Found {0} missing blocklisthash entries, repairing", itemswithnoblocklisthash);
                 await using (var c2 = m_connection.CreateCommand(m_rtr.Transaction))
                 await using (var c3 = m_connection.CreateCommand(m_rtr.Transaction))
@@ -1610,7 +1526,11 @@ namespace Duplicati.Library.Main.Database.Local
                 Logging.Log.WriteInformationMessage(LOGTAG, "MissingBlocklisthashesRepaired", "Missing blocklisthashes repaired succesfully");
 
                 await m_rtr.CommitAsync(token: token).ConfigureAwait(false);
+
+                return true;
             }
+
+            return false;
 
         }
 
@@ -1619,9 +1539,10 @@ namespace Duplicati.Library.Main.Database.Local
         /// </summary>
         /// <param name="blocksize">The size of each block in bytes.</param>
         /// <param name="hashsize">The size of each hash in bytes.</param>
+        /// <param name="dryrun">If <c>true</c>, only report what would be repaired.</param>
         /// <param name="token">A cancellation token to cancel the operation.</param>
-        /// <returns>A task that when completed indicates that the repair has been attempted.</returns>
-        public async Task FixDuplicateBlocklistHashesAsync(long blocksize, long hashsize, CancellationToken token)
+        /// <returns><c>true</c> if there was something to repair.</returns>
+        public async Task<bool> FixDuplicateBlocklistHashesAsync(long blocksize, long hashsize, bool dryrun, CancellationToken token)
         {
             await using var cmd = m_connection.CreateCommand(m_rtr.Transaction);
 
@@ -1650,6 +1571,12 @@ namespace Duplicati.Library.Main.Database.Local
 
             if (x > 0)
             {
+                if (dryrun)
+                {
+                    Logging.Log.WriteDryrunMessage(LOGTAG, "DuplicateBlocklistHashes", "Would repair duplicate blocklisthash entries");
+                    return true;
+                }
+
                 Logging.Log.WriteInformationMessage(LOGTAG, "DuplicateBlocklistHashes", "Found duplicate blocklisthash entries, repairing");
 
                 var unique_count = await cmd.ExecuteScalarInt64Async(@"
@@ -1720,7 +1647,11 @@ namespace Duplicati.Library.Main.Database.Local
                 Logging.Log.WriteInformationMessage(LOGTAG, "DuplicateBlocklistHashesRepaired", "Duplicate blocklisthashes repaired succesfully");
 
                 await m_rtr.CommitAsync(token: token).ConfigureAwait(false);
+
+                return true;
             }
+
+            return false;
         }
 
         /// <summary>
@@ -2124,6 +2055,78 @@ namespace Duplicati.Library.Main.Database.Local
                 .ConfigureAwait(false);
 
             return total;
+        }
+
+        /// <summary>
+        /// Removes the blocksets that have a length but no blocks, and that no file or metadata uses.
+        /// </summary>
+        /// <remarks>
+        /// Such a blockset is left when a file could not be added to the database, and the consistency
+        /// check then stops every backup. No file is lost by removing it, as no file uses it, and
+        /// <c>purge-broken-files</c> cannot remove it, as it only looks at files. A blockset without
+        /// blocks that a file or metadata uses is left for <c>purge-broken-files</c>, as the file
+        /// cannot be restored.
+        /// </remarks>
+        /// <param name="dryrun">If <c>true</c>, only report what would be removed.</param>
+        /// <param name="token">A cancellation token to cancel the operation.</param>
+        /// <returns>A task that when awaited returns the number of blocksets removed, or the number that would be removed in a dry-run.</returns>
+        public async Task<long> FixUnusedBlocksetsWithoutBlocksAsync(bool dryrun, CancellationToken token)
+        {
+            await using var cmd = m_connection.CreateCommand()
+                .SetTransaction(m_rtr);
+
+            const string unusedBlocksets = @"
+                SELECT ""ID""
+                FROM ""Blockset""
+                WHERE
+                    ""Length"" > 0
+                    AND ""ID"" NOT IN (
+                        SELECT ""BlocksetID""
+                        FROM ""BlocksetEntry""
+                    )
+                    AND ""ID"" NOT IN (
+                        SELECT ""BlocksetID""
+                        FROM ""FileLookup""
+                    )
+                    AND ""ID"" NOT IN (
+                        SELECT ""BlocksetID""
+                        FROM ""Metadataset""
+                    )
+            ";
+
+            var count = await cmd.ExecuteScalarInt64Async($@"
+                SELECT COUNT(*)
+                FROM ({unusedBlocksets})
+            ", 0, token)
+                .ConfigureAwait(false);
+
+            if (count <= 0)
+                return 0;
+
+            if (dryrun)
+            {
+                Logging.Log.WriteDryrunMessage(LOGTAG, "UnusedBlocksetsWithoutBlocks", "Would remove {0} blocksets that have no blocks and are not used by any file", count);
+                return count;
+            }
+
+            Logging.Log.WriteInformationMessage(LOGTAG, "UnusedBlocksetsWithoutBlocks", "Removing {0} blocksets that have no blocks and are not used by any file", count);
+
+            await cmd.ExecuteNonQueryAsync($@"
+                DELETE FROM ""BlocklistHash""
+                WHERE ""BlocksetID"" IN ({unusedBlocksets})
+            ", token)
+                .ConfigureAwait(false);
+
+            await cmd.ExecuteNonQueryAsync($@"
+                DELETE FROM ""Blockset""
+                WHERE ""ID"" IN ({unusedBlocksets})
+            ", token)
+                .ConfigureAwait(false);
+
+            await m_rtr.CommitAsync("FixUnusedBlocksetsWithoutBlocks", true, token)
+                .ConfigureAwait(false);
+
+            return count;
         }
 
         /// <summary>

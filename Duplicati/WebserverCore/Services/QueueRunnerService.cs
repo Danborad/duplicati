@@ -76,6 +76,13 @@ public class QueueRunnerService(
         lock (_lock)
             if (skipQueue)
                 _tasks.Insert(0, task);
+            else if (task.Operation == Duplicati.Server.Serialization.DuplicatiOperation.Restore)
+            {
+                // Someone waits for a restore, so it goes before the backups and other tasks
+                // that wait, after the restores that were asked for before it
+                var index = _tasks.FindIndex(x => x.Operation != Duplicati.Server.Serialization.DuplicatiOperation.Restore);
+                _tasks.Insert(index < 0 ? _tasks.Count : index, task);
+            }
             else
                 _tasks.Add(task);
 
@@ -83,6 +90,46 @@ public class QueueRunnerService(
         eventPollNotify.SignalTaskQueueUpdate();
         StartNextTask();
         return task.TaskID;
+    }
+
+    /// <inheritdoc/>
+    public async Task<IList<IQueuedTask>> RemoveWaitingTasksAsync()
+    {
+        List<IQueuedTask> removed;
+        lock (_lock)
+        {
+            removed = [.. _tasks];
+            _tasks.Clear();
+        }
+
+        foreach (var task in removed)
+        {
+            Library.Logging.Log.WriteInformationMessage(LOGTAG, "QueuedTaskRemoved", "Task {0} was removed from the queue before it started", task.TaskID);
+            task.TaskFinished = DateTime.UtcNow;
+            AddTaskResult(new CachedTaskResult(task.TaskID, task.BackupID, null, task.TaskFinished, null, null, null, task.Operation, true));
+
+            // The scheduler moves the schedule of a scheduled run on when it finishes. Without
+            // that, the run would be due again, and run, after the next start of the server.
+            try
+            {
+                if (task.OnFinished != null)
+                    await task.OnFinished(null).ConfigureAwait(false);
+            }
+            catch (Exception ex)
+            {
+                connection.LogError(task.BackupID, "Error in worker", ex);
+            }
+
+            eventPollNotify.SignalTaskCompleted(task.TaskID);
+        }
+
+        if (removed.Count > 0)
+        {
+            eventPollNotify.SignalNewEvent();
+            eventPollNotify.SignalTaskQueueUpdate();
+        }
+
+        return removed;
     }
 
     public bool GetIsActive()
@@ -165,9 +212,19 @@ public class QueueRunnerService(
 
             var result = await Runner.RunAsync(connection, eventPollNotify, notificationUpdateService, progressStateProviderService, applicationSettings, changeTracking, task, true).ConfigureAwait(false);
 
+            // The task is reported as finished as soon as its result is stored below, and a client
+            // may then use the database at once, so the lock is released first. Nothing after this
+            // uses the database of the task.
+            if (dbLock != null)
+            {
+                var released = dbLock;
+                dbLock = null;
+                await released.DisposeAsync().ConfigureAwait(false);
+            }
+
             // If the task is completed, don't call OnFinished again
             completed = true;
-            AddTaskResult(new CachedTaskResult(task.TaskID, task.BackupID, task.TaskStarted, task.TaskFinished ?? DateTime.Now, null, GetResultErrorMessage(result)));
+            AddTaskResult(new CachedTaskResult(task.TaskID, task.BackupID, task.TaskStarted, task.TaskFinished ?? DateTime.UtcNow, null, GetResultErrorMessage(result), TaskResultSummary.FromResults(result), task.Operation, false));
             if (task.OnFinished != null)
                 await task.OnFinished(null).ConfigureAwait(false);
         }
@@ -176,14 +233,14 @@ public class QueueRunnerService(
             // The run was skipped before it started, which is not an error
             Library.Logging.Log.WriteInformationMessage(LOGTAG, "ScheduledRunSkipped", ex.Message);
             completed = true;
-            AddTaskResult(new CachedTaskResult(task.TaskID, task.BackupID, task.TaskStarted, DateTime.UtcNow, null));
+            AddTaskResult(new CachedTaskResult(task.TaskID, task.BackupID, task.TaskStarted, DateTime.UtcNow, null, null, null, task.Operation, true));
         }
         catch (Exception ex)
         {
             connection.LogError(task.BackupID, "Error in worker", ex);
             if (!completed)
             {
-                AddTaskResult(new CachedTaskResult(task.TaskID, task.BackupID, task.TaskStarted, task.TaskFinished ?? DateTime.Now, ex));
+                AddTaskResult(new CachedTaskResult(task.TaskID, task.BackupID, task.TaskStarted, task.TaskFinished ?? DateTime.UtcNow, ex, null, null, task.Operation, false));
                 if (task.OnFinished != null)
                     await task.OnFinished(ex).ConfigureAwait(false);
             }

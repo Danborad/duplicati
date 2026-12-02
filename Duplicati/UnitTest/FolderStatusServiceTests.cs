@@ -64,6 +64,7 @@ public class FolderStatusServiceTests
         public void Pause() { }
         public IList<Tuple<long, string?>> GetQueueWithIds() => new List<Tuple<long, string?>>();
         public void CancelCurrentTaskLockWait(long taskID) { }
+        public Task<IList<IQueuedTask>> RemoveWaitingTasksAsync() => Task.FromResult<IList<IQueuedTask>>([]);
         public Task<IBasicResults?> RunImmediatelyAsync(IQueuedTask task) => Task.FromResult<IBasicResults?>(null);
     }
 
@@ -101,6 +102,8 @@ public class FolderStatusServiceTests
         public long ConnectionStringID { get; set; } = -1;
         public OperationType OperationType { get; set; } = OperationType.Backup;
         public bool Enabled { get; set; } = true;
+        public string RunAfterBackupID { get; set; } = null!;
+        public RunAfterCondition RunAfterCondition { get; set; } = RunAfterCondition.Success;
         public string DBPath => string.Empty;
         public string[] Sources { get; set; } = Array.Empty<string>();
         public ISetting[] Settings { get; set; } = Array.Empty<ISetting>();

@@ -44,9 +44,25 @@ namespace Duplicati.Library.Backend.GoogleCloudStorage
         private const string STORAGECLASS_OPTION = "gcs-storage-class";
         private const string SERVICE_ACCOUNT_JSON_OPTION = "gcs-service-account-json";
         private const string SERVICE_ACCOUNT_FILE_OPTION = "gcs-service-account-file";
+        /// <summary>
+        /// The option that supplies an OAuth access token obtained elsewhere
+        /// </summary>
+        internal const string ACCESS_TOKEN_OPTION = "gcs-access-token";
+        /// <summary>
+        /// The option that names the storage classes whose objects are reported as archived
+        /// </summary>
+        private const string ARCHIVE_CLASSES_OPTION = "gcs-archive-classes";
         private const string RETENTION_POLICY_MODE_OPTION = "gcs-retention-policy-mode";
 
         private const RetentionPolicyMode DEFAULT_RETENTION_POLICY_MODE = RetentionPolicyMode.Unlocked;
+
+        /// <summary>
+        /// The storage classes that are considered archive classes unless the option says otherwise.
+        /// Objects in them can be read at once, but each read has a retrieval fee and moves them
+        /// out of the cold class under Autoclass, so they are left out of verification like
+        /// archived objects elsewhere.
+        /// </summary>
+        private static readonly IReadOnlySet<string> DEFAULT_ARCHIVE_CLASSES = new HashSet<string>(["COLDLINE", "ARCHIVE"], StringComparer.OrdinalIgnoreCase);
 
         /// <summary>
         /// The scope used to request access to Google Cloud Storage.
@@ -74,6 +90,10 @@ namespace Duplicati.Library.Backend.GoogleCloudStorage
         private readonly string? m_location;
         private readonly string? m_storage_class;
         private readonly RetentionPolicyMode m_retention_policy_mode;
+        /// <summary>
+        /// The storage classes whose objects are reported as archived
+        /// </summary>
+        private readonly IReadOnlySet<string> m_archive_classes;
         private readonly TimeoutOptionsHelper.Timeouts m_timeouts;
 
         public GoogleCloudStorage()
@@ -84,9 +104,22 @@ namespace Duplicati.Library.Backend.GoogleCloudStorage
             m_timeouts = null!;
             m_create_oauth_fullcontrol = null!;
             m_retention_policy_mode = RetentionPolicyMode.Locked;
+            m_archive_classes = DEFAULT_ARCHIVE_CLASSES;
         }
 
         public GoogleCloudStorage(string url, Dictionary<string, string?> options)
+            : this(url, options, null)
+        {
+        }
+
+        /// <summary>
+        /// Creates a backend, optionally talking through the supplied <see cref="HttpClient"/>
+        /// so the Cloud Storage API responses can be decided by a test
+        /// </summary>
+        /// <param name="url">The backend url</param>
+        /// <param name="options">The options to use</param>
+        /// <param name="httpClient">The client to send the requests through, or <c>null</c> to use the default; used for testing</param>
+        internal GoogleCloudStorage(string url, Dictionary<string, string?> options, HttpClient? httpClient)
         {
             var uri = new Utility.RelaxedUri(url);
 
@@ -100,17 +133,38 @@ namespace Duplicati.Library.Backend.GoogleCloudStorage
 
             var serviceAccountFile = options.GetValueOrDefault(SERVICE_ACCOUNT_FILE_OPTION);
             var serviceAccountJson = options.GetValueOrDefault(SERVICE_ACCOUNT_JSON_OPTION);
+            var accessToken = options.GetValueOrDefault(ACCESS_TOKEN_OPTION);
             m_timeouts = TimeoutOptionsHelper.Parse(options);
             m_project = options.GetValueOrDefault(PROJECT_OPTION);
             m_location = options.GetValueOrDefault(LOCATION_OPTION);
             m_storage_class = options.GetValueOrDefault(STORAGECLASS_OPTION);
+            m_archive_classes = ParseArchiveClasses(options.GetValueOrDefault(ARCHIVE_CLASSES_OPTION));
 
             m_retention_policy_mode = Utility.Utility.ParseEnumOption(options, RETENTION_POLICY_MODE_OPTION, DEFAULT_RETENTION_POLICY_MODE);
             // Read as a service account and nothing else. Both options are documented as taking
             // the JSON key of a service account, and the loader that takes any kind of credential
             // would read whatever arrived -- including an external account configuration, which
             // names the endpoint it fetches tokens from.
-            if (!string.IsNullOrWhiteSpace(serviceAccountJson))
+            if (!string.IsNullOrWhiteSpace(accessToken))
+            {
+                // The token carries the access it was issued with, so the same client serves
+                // the requests that otherwise need the full control scope
+                var client = new AccessTokenHttpClient(accessToken, httpClient);
+                m_oauth = client;
+                m_create_oauth_fullcontrol = () => client;
+            }
+            else if (httpClient != null)
+            {
+                var authId = AuthIdOptionsHelper.Parse(options)
+                    .RequireCredentials(TOKEN_URL);
+
+                m_oauth = new GoogleOAuthHelperHttpClient(authId.AuthId!, this.ProtocolKey, authId.OAuthUrl, httpClient)
+                {
+                    AutoAuthHeader = true
+                };
+                m_create_oauth_fullcontrol = () => null;
+            }
+            else if (!string.IsNullOrWhiteSpace(serviceAccountJson))
             {
                 m_oauth = new ServiceAccountHttpClient(CredentialFactory.FromJson<ServiceAccountCredential>(serviceAccountJson).ToGoogleCredential().CreateScoped(CREDENTIAL_SCOPE));
                 m_create_oauth_fullcontrol = () => new ServiceAccountHttpClient(CredentialFactory.FromJson<ServiceAccountCredential>(serviceAccountJson).ToGoogleCredential().CreateScoped(CREDENTIAL_SCOPE_FULL_CONTROL));
@@ -135,22 +189,16 @@ namespace Duplicati.Library.Backend.GoogleCloudStorage
         }
 
         /// <summary>
-        /// Creates a backend that talks through the supplied <see cref="HttpClient"/>,
-        /// so the Cloud Storage API responses can be decided by a test
+        /// Parses the archive storage classes from the option value
         /// </summary>
-        /// <param name="url">The backend url</param>
-        /// <param name="options">The options to use</param>
-        /// <param name="httpClient">The client to send the requests through</param>
-        internal GoogleCloudStorage(string url, Dictionary<string, string?> options, HttpClient httpClient)
-            : this(url, options)
+        /// <param name="storageClasses">The comma separated storage classes, or empty for the defaults</param>
+        /// <returns>The storage classes, compared without case</returns>
+        private static IReadOnlySet<string> ParseArchiveClasses(string? storageClasses)
         {
-            var authId = AuthIdOptionsHelper.Parse(options)
-                .RequireCredentials(TOKEN_URL);
+            if (string.IsNullOrWhiteSpace(storageClasses))
+                return DEFAULT_ARCHIVE_CLASSES;
 
-            m_oauth = new GoogleOAuthHelperHttpClient(authId.AuthId!, this.ProtocolKey, authId.OAuthUrl, httpClient)
-            {
-                AutoAuthHeader = true
-            };
+            return new HashSet<string>(storageClasses.Split(new char[] { ',' }, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries), StringComparer.OrdinalIgnoreCase);
         }
 
         private class ListBucketResponse
@@ -169,6 +217,10 @@ namespace Duplicati.Library.Backend.GoogleCloudStorage
             /// When supplied on upload, the server validates the received data against it and rejects the upload on mismatch.
             /// </summary>
             public string? crc32c { get; set; }
+            /// <summary>
+            /// The storage class the object is currently stored in
+            /// </summary>
+            public string? storageClass { get; set; }
         }
 
         private class CreateBucketRequest
@@ -243,12 +295,13 @@ namespace Duplicati.Library.Backend.GoogleCloudStorage
                         var name = f.name ?? "";
                         if (name.StartsWith(m_prefix, StringComparison.OrdinalIgnoreCase))
                             name = name.Substring(m_prefix.Length);
-                        if (f.size == null)
-                            yield return new FileEntry(name);
-                        else if (f.updated == null)
-                            yield return new FileEntry(name, f.size.Value);
-                        else
-                            yield return new FileEntry(name, f.size.Value, f.updated.Value, f.updated.Value);
+                        var entry = f.size == null
+                            ? new FileEntry(name)
+                            : f.updated == null
+                                ? new FileEntry(name, f.size.Value)
+                                : new FileEntry(name, f.size.Value, f.updated.Value, f.updated.Value);
+                        entry.IsArchived = f.storageClass != null && m_archive_classes.Contains(f.storageClass);
+                        yield return entry;
                     }
 
                 var token = resp.nextPageToken;
@@ -422,9 +475,11 @@ namespace Duplicati.Library.Backend.GoogleCloudStorage
                 return [
                     new CommandLineArgument(LOCATION_OPTION, CommandLineArgument.ArgumentType.String, Strings.GoogleCloudStorage.LocationDescriptionShort, Strings.GoogleCloudStorage.LocationDescriptionLong(locations.ToString())),
                     new CommandLineArgument(STORAGECLASS_OPTION, CommandLineArgument.ArgumentType.String, Strings.GoogleCloudStorage.StorageclassDescriptionShort, Strings.GoogleCloudStorage.StorageclassDescriptionLong(storageClasses.ToString())),
+                    new CommandLineArgument(ARCHIVE_CLASSES_OPTION, CommandLineArgument.ArgumentType.Flags, Strings.GoogleCloudStorage.ArchiveClassesDescriptionShort, Strings.GoogleCloudStorage.ArchiveClassesDescriptionLong, string.Join(",", DEFAULT_ARCHIVE_CLASSES), null, WebApi.GoogleCloudStorage.KNOWN_GCS_STORAGE_CLASSES.Select(x => x.Value).OfType<string>().ToArray()),
                     .. AuthIdOptionsHelper.GetOptions(TOKEN_URL),
                     new CommandLineArgument(SERVICE_ACCOUNT_JSON_OPTION, CommandLineArgument.ArgumentType.Password, Strings.GoogleCloudStorage.ServiceAccountJsonDescriptionShort, Strings.GoogleCloudStorage.ServiceAccountJsonDescriptionLong),
                     new CommandLineArgument(SERVICE_ACCOUNT_FILE_OPTION, CommandLineArgument.ArgumentType.String, Strings.GoogleCloudStorage.ServiceAccountFileDescriptionShort, Strings.GoogleCloudStorage.ServiceAccountFileDescriptionLong),
+                    new CommandLineArgument(ACCESS_TOKEN_OPTION, CommandLineArgument.ArgumentType.Password, Strings.GoogleCloudStorage.AccessTokenDescriptionShort, Strings.GoogleCloudStorage.AccessTokenDescriptionLong),
                     new CommandLineArgument(RETENTION_POLICY_MODE_OPTION, CommandLineArgument.ArgumentType.Enumeration, Strings.GoogleCloudStorage.RetentionPolicyModeDescriptionShort, Strings.GoogleCloudStorage.RetentionPolicyModeDescriptionLong, DEFAULT_RETENTION_POLICY_MODE.ToString(), null, Enum.GetNames(typeof(RetentionPolicyMode))),
                     new CommandLineArgument(PROJECT_OPTION, CommandLineArgument.ArgumentType.String, Strings.GoogleCloudStorage.ProjectDescriptionShort, Strings.GoogleCloudStorage.ProjectDescriptionLong),
                     .. TimeoutOptionsHelper.GetOptions(),
@@ -456,7 +511,7 @@ namespace Duplicati.Library.Backend.GoogleCloudStorage
             var item = new BucketResourceItem { name = m_prefix + remotename, crc32c = crc32c };
 
             var url = WebApi.GoogleCloudStorage.PutUrl(m_bucket);
-            var res = await GoogleCommon.ChunkedUploadWithResumeAsync<BucketResourceItem, BucketResourceItem>(m_oauth, item, url, content, m_timeouts.ShortTimeout, m_timeouts.ReadWriteTimeout, cancelToken, HttpMethod.Post).ConfigureAwait(false);
+            var res = await GoogleCommon.ChunkedUploadWithResumeAsync<BucketResourceItem, BucketResourceItem>(m_oauth, item, url, content, m_timeouts.ShortTimeout, m_timeouts.ReadWriteTimeout, m_timeouts.UploadCompletionTimeout, cancelToken, HttpMethod.Post).ConfigureAwait(false);
 
             if (res == null)
                 throw new Exception("Upload succeeded, but no data was returned");

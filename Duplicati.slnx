@@ -18,7 +18,6 @@
     </Project>
     <Project Path="Duplicati/Library/Backend/Jottacloud/Duplicati.Library.Backend.Jottacloud.csproj" />
     <Project Path="Duplicati/Library/Backend/Mega/Duplicati.Library.Backend.Mega.csproj" />
-    <Project Path="Duplicati/Library/Backend/MovistarCloud/Duplicati.Library.Backend.MovistarCloud.csproj" />
     <Project Path="Duplicati/Library/Backend/OneDrive/Duplicati.Library.Backend.OneDrive.csproj" />
     <Project Path="Duplicati/Library/Backend/OpenStack/Duplicati.Library.Backend.OpenStack.csproj" />
     <Project Path="Duplicati/Library/Backend/pCloud/Duplicati.Library.Backend.pCloud.csproj" />
@@ -81,7 +80,6 @@
     <Project Path="Duplicati/PackageRef/Duplicati.PackageRef.csproj" />
   </Folder>
   <Folder Name="/Proprietary/">
-    <Project Path="proprietary/DiskImage/Duplicati.Proprietary.DiskImage.csproj" />
     <Project Path="proprietary/LicenseChecker/Duplicati.Proprietary.LicenseChecker.csproj" />
     <Project Path="proprietary/LoaderHelper/Duplicati.Proprietary.LoaderHelper.csproj" />
     <Project Path="proprietary/GoogleWorkspace/Duplicati.Proprietary.GoogleWorkspace.csproj" />
@@ -89,6 +87,7 @@
   </Folder>
   <Folder Name="/SourceProviders/">
     <Project Path="Duplicati/Library/SourceProvider/Builtin/Duplicati.Library.SourceProvider.Builtin.csproj" />
+    <Project Path="Duplicati/Library/SourceProvider/DiskImage/Duplicati.Library.SourceProvider.DiskImage.csproj" />
   </Folder>
   <Folder Name="/Tools/">
     <Project Path="Tools/RemoteSynchronization/RemoteSynchronization.csproj" />

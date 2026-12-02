@@ -32,6 +32,7 @@ using Duplicati.Library.Interface;
 using Duplicati.Library.Main.IPC.Dto;
 using Duplicati.Library.Utility;
 using StreamJsonRpc;
+using StreamJsonRpc.Protocol;
 
 #nullable enable
 
@@ -316,6 +317,10 @@ public class ControllerRpcProxy : IController, IDisposable, IControllerRpcCallba
         {
             throw ConnectionLost(method, ex);
         }
+        catch (RemoteInvocationException ex) when (FromRemoteException(ex) is { } mapped)
+        {
+            throw mapped;
+        }
     }
 
     /// <summary>
@@ -335,6 +340,26 @@ public class ControllerRpcProxy : IController, IDisposable, IControllerRpcCallba
         {
             throw ConnectionLost(method, ex);
         }
+        catch (RemoteInvocationException ex) when (FromRemoteException(ex) is { } mapped)
+        {
+            throw mapped;
+        }
+    }
+
+    /// <summary>
+    /// Recreates the exceptions that callers catch by their type, such as a missing destination folder.
+    /// The controller process reports an exception by its type name only, so any other exception is passed on as it arrived.
+    /// </summary>
+    /// <param name="ex">The exception reported by the controller process</param>
+    /// <returns>The recreated exception, or <c>null</c> if the type is not one of them</returns>
+    internal static Exception? FromRemoteException(RemoteInvocationException ex)
+    {
+        var typeName = (ex.DeserializedErrorData as CommonErrorData)?.TypeName;
+        if (typeName == typeof(FolderMissingException).FullName)
+            return new FolderMissingException(ex.Message, ex);
+        if (typeName == typeof(FileMissingException).FullName)
+            return new FileMissingException(ex.Message, ex);
+        return null;
     }
 
     /// <summary>
@@ -497,7 +522,7 @@ public class ControllerRpcProxy : IController, IDisposable, IControllerRpcCallba
     /// <summary>
     /// Called by the RPC server when a log message is written
     /// </summary>
-    public Task OnLogMessageAsync(LogEntryDto entry)
+    public Task OnLogMessageAsync(LogEntryDto? entry)
     {
         if (_messageSink != null && entry != null)
         {
@@ -537,7 +562,7 @@ public class ControllerRpcProxy : IController, IDisposable, IControllerRpcCallba
     /// <summary>
     /// Called by the RPC server when an operation completes
     /// </summary>
-    public Task OnOperationCompletedAsync(OperationResultDto result, ExceptionDto exception)
+    public Task OnOperationCompletedAsync(OperationResultDto? result, ExceptionDto? exception)
     {
         // The operation completion is handled by the return value of the RPC call
         return Task.CompletedTask;
@@ -546,7 +571,7 @@ public class ControllerRpcProxy : IController, IDisposable, IControllerRpcCallba
     /// <summary>
     /// Called by the RPC server when backend progress updates
     /// </summary>
-    public Task OnBackendProgressAsync(BackendProgressDto progress)
+    public Task OnBackendProgressAsync(BackendProgressDto? progress)
     {
         if (_messageSink != null && progress != null)
             _messageSink.SetBackendProgress(new BackendProgressWrapper(progress));
@@ -556,7 +581,7 @@ public class ControllerRpcProxy : IController, IDisposable, IControllerRpcCallba
     /// <summary>
     /// Called by the RPC server when operation progress updates
     /// </summary>
-    public Task OnOperationProgressAsync(OperationProgressDto progress)
+    public Task OnOperationProgressAsync(OperationProgressDto? progress)
     {
         if (_messageSink != null && progress != null)
         {
@@ -734,6 +759,14 @@ public class ControllerRpcProxy : IController, IDisposable, IControllerRpcCallba
     /// <inheritdoc />
     public async Task<IListAffectedResults> ListAffectedAsync(List<string>? args, Action<IListAffectedResults>? callback = null)
         => await InvokeAsync<IListAffectedResults>(nameof(IController.ListAffectedAsync), args).ConfigureAwait(false);
+
+    /// <inheritdoc />
+    public async Task<IListRestoreVolumesResults> ListRestoreVolumesAsync(string[]? paths, IFilter? filter = null)
+        => await InvokeAsync<IListRestoreVolumesResults>(nameof(IController.ListRestoreVolumesAsync), paths, filter).ConfigureAwait(false);
+
+    /// <inheritdoc />
+    public async Task<IUnfreezeResults> UnfreezeAsync(string[]? paths, IFilter? filter = null)
+        => await InvokeAsync<IUnfreezeResults>(nameof(IController.UnfreezeAsync), paths, filter).ConfigureAwait(false);
 
     /// <inheritdoc />
     public async Task<IRestoreControlFilesResults> RestoreControlFilesAsync(IEnumerable<string>? files = null, IFilter? filter = null)

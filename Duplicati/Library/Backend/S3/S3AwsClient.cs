@@ -387,12 +387,10 @@ namespace Duplicati.Library.Backend
         /// <returns>>A task representing the asynchronous operation</returns>
         public virtual async Task AddFileStreamAsync(string bucketName, string keyName, Stream source, string md5, string sha256, long contentLength, CancellationToken cancelToken)
         {
-            using var ts = source.ObserveReadTimeout(m_timeouts.ReadWriteTimeout, false, TimeoutMode.Gap);
             var objectAddRequest = new PutObjectRequest
             {
                 BucketName = bucketName,
                 Key = keyName,
-                InputStream = ts,
                 UseChunkEncoding = m_useChunkEncoding,
                 MD5Digest = md5,
                 ChecksumAlgorithm = ChecksumAlgorithm.SHA256,
@@ -418,7 +416,11 @@ namespace Duplicati.Library.Backend
 
             try
             {
-                await m_client.PutObjectAsync(objectAddRequest, cancelToken);
+                await Utility.Utility.WithUploadTimeout(source, m_timeouts.ReadWriteTimeout, m_timeouts.UploadCompletionTimeout, cancelToken, (ts, ct) =>
+                {
+                    objectAddRequest.InputStream = ts;
+                    return m_client.PutObjectAsync(objectAddRequest, ct);
+                }).ConfigureAwait(false);
             }
             catch (AmazonS3Exception s3Ex)
             {
@@ -584,12 +586,19 @@ namespace Duplicati.Library.Backend
                         };
                         var listResponsev1 = await Utility.Utility.WithTimeout(m_timeouts.ListTimeout, cancellationToken, ct => m_client.ListObjectsAsync(listRequest, ct)).ConfigureAwait(false);
 
-                        // Map the V1 response to the V2 response
+                        // Map the V1 response to the V2 response. Without a delimiter S3 leaves
+                        // out NextMarker, and the next page starts after the last key returned.
+                        var nextMarker = listResponsev1.NextMarker;
+                        if (string.IsNullOrEmpty(nextMarker) && (listResponsev1.IsTruncated ?? false))
+                            nextMarker = listResponsev1.S3Objects?.LastOrDefault()?.Key;
+                        if (string.IsNullOrEmpty(nextMarker) && (listResponsev1.IsTruncated ?? false))
+                            throw new InvalidOperationException($"The listing of {prefix} was cut short without saying where to continue");
+
                         listResponse = new ListObjectsV2Response
                         {
                             CommonPrefixes = listResponsev1.CommonPrefixes,
                             IsTruncated = listResponsev1.IsTruncated,
-                            NextContinuationToken = listResponsev1.NextMarker,
+                            NextContinuationToken = nextMarker,
                             S3Objects = listResponsev1.S3Objects
                         };
                     }
@@ -767,6 +776,64 @@ namespace Duplicati.Library.Backend
             {
                 if (ex.StatusCode == System.Net.HttpStatusCode.NotFound || "NoSuchKey".Equals(ex.ErrorCode, StringComparison.OrdinalIgnoreCase))
                     return null;
+                throw;
+            }
+        }
+
+        /// <summary>
+        /// The storage classes whose objects have to be brought back before they can be read.
+        /// Glacier Instant Retrieval is read directly, so it is not one of them.
+        /// </summary>
+        private static readonly IReadOnlySet<S3StorageClass> RESTORE_REQUIRED_CLASSES = new HashSet<S3StorageClass>([
+            S3StorageClass.Glacier, S3StorageClass.DeepArchive
+        ]);
+
+        /// <inheritdoc />
+        public async Task<ArchiveRestoreState> GetArchiveRestoreStateAsync(string bucketName, string keyName, CancellationToken cancelToken)
+        {
+            try
+            {
+                var request = new GetObjectMetadataRequest { BucketName = bucketName, Key = keyName };
+                var response = await Utility.Utility.WithTimeout(m_timeouts.ShortTimeout, cancelToken, ct => m_client.GetObjectMetadataAsync(request, ct)).ConfigureAwait(false);
+
+                if (response.RestoreInProgress == true)
+                    return ArchiveRestoreState.RestoreInProgress;
+
+                // A restored copy can be read until it expires
+                if (response.StorageClass != null && RESTORE_REQUIRED_CLASSES.Contains(response.StorageClass) && response.RestoreExpiration == null)
+                    return ArchiveRestoreState.Archived;
+
+                return ArchiveRestoreState.Available;
+            }
+            catch (AmazonS3Exception s3Ex)
+            {
+                TranslateException(s3Ex, keyName);
+                throw;
+            }
+        }
+
+        /// <inheritdoc />
+        public async Task RequestArchiveRestoreAsync(string bucketName, string keyName, int days, string tier, CancellationToken cancelToken)
+        {
+            var request = new RestoreObjectRequest
+            {
+                BucketName = bucketName,
+                Key = keyName,
+                Days = days,
+                RetrievalTier = GlacierJobTier.FindValue(tier)
+            };
+
+            try
+            {
+                await Utility.Utility.WithTimeout(m_timeouts.ShortTimeout, cancelToken, ct => m_client.RestoreObjectAsync(request, ct)).ConfigureAwait(false);
+            }
+            catch (AmazonS3Exception s3Ex) when ("RestoreAlreadyInProgress".Equals(s3Ex.ErrorCode, StringComparison.OrdinalIgnoreCase))
+            {
+                // Asked for already, which is the outcome wanted
+            }
+            catch (AmazonS3Exception s3Ex)
+            {
+                TranslateException(s3Ex, keyName);
                 throw;
             }
         }

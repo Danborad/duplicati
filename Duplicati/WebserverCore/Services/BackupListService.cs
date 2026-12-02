@@ -47,14 +47,16 @@ public class BackupListService(Connection connection) : IBackupListService
             var backup = new Backup()
             {
                 ID = null,
-                Name = data.Backup.Name,
-                Description = data.Backup.Description,
+                Name = data.Backup.Name ?? "",
+                Description = data.Backup.Description ?? "",
                 Tags = data.Backup.Tags,
-                TargetURL = data.Backup.TargetURL,
+                TargetURL = data.Backup.TargetURL ?? "",
                 ConnectionStringID = data.Backup.ConnectionStringID,
-                OperationType = data.Backup.OperationType,
+                OperationType = data.Backup.OperationType ?? Server.Serialization.OperationType.Backup,
                 Enabled = data.Backup.Enabled ?? true,
-                Sources = data.Backup.Sources,
+                RunAfterBackupID = string.IsNullOrWhiteSpace(data.Backup.RunAfterBackupID) ? null : data.Backup.RunAfterBackupID,
+                RunAfterCondition = data.Backup.RunAfterCondition ?? Server.Serialization.RunAfterCondition.Success,
+                Sources = data.Backup.Sources ?? [],
                 Settings = settings.Select(x => new Setting()
                 {
                     Name = x.Name,
@@ -111,7 +113,7 @@ public class BackupListService(Connection connection) : IBackupListService
             {
                 if (existingDb)
                 {
-                    backup.SetDBPath(Library.Main.CLIDatabaseLocator.GetDatabasePathForCLI(data.Backup.TargetURL, null, false, false, false));
+                    backup.SetDBPath(Library.Main.CLIDatabaseLocator.GetDatabasePathForCLI(backup.TargetURL, null, false, false, false));
                     if (string.IsNullOrWhiteSpace(data.Backup.DBPath))
                         throw new Exception("Unable to find remote db path?");
                 }
@@ -130,7 +132,7 @@ public class BackupListService(Connection connection) : IBackupListService
                 }
             }
 
-            return new Dto.CreateBackupDto(assignedId, backup.IsTemporary);
+            return new Dto.CreateBackupDto(assignedId, temporary);
         }
         catch (Exception ex)
         {
@@ -145,14 +147,30 @@ public class BackupListService(Connection connection) : IBackupListService
     }
 
     /// <inheritdoc/>
-    public ImportBackupOutputDto Import(bool cmdline, bool import_metadata, bool direct, bool temporary, string passphrase, string tempfile, Dictionary<string, string>? replace_settings)
+    public ImportBackupOutputDto Import(bool cmdline, bool import_metadata, bool direct, bool temporary, string passphrase, string tempfile, Dictionary<string, string>? replace_settings, bool expand_env_vars = false, string? global_options = null)
     {
+        var globalOptions = ParseGlobalOptionsImport(global_options);
+        if (globalOptions == GlobalOptionsImport.Apply && !direct)
+            throw new BadRequestException("Global options can only be applied when the backup is imported directly");
+
         try
         {
             if (cmdline)
                 throw new BadRequestException("Import from commandline not yet implemented");
 
             var ipx = BackupImportExportHandler.LoadConfiguration(tempfile, import_metadata, () => passphrase);
+
+            // The variables are in the configuration file; values given to replace are used as they are
+            if (expand_env_vars)
+            {
+                ExpandEnvironmentVariables(ipx.Backup);
+                foreach (var setting in ipx.GlobalSettings ?? [])
+                    setting.Value = ExpandValue(setting.Value);
+            }
+
+            if (globalOptions == GlobalOptionsImport.Merge)
+                MergeGlobalOptions(ipx.Backup, ipx.GlobalSettings);
+
             if (replace_settings != null)
             {
                 foreach (var kvp in replace_settings.Where(k => k.Value != null && k.Key.StartsWith("settings.", StringComparison.OrdinalIgnoreCase)).ToDictionary(k => k.Key.Substring("settings.".Length), v => v.Value))
@@ -203,6 +221,9 @@ public class BackupListService(Connection connection) : IBackupListService
                         connection.AddOrUpdateBackupAndSchedule(ipx.Backup, ipx.Schedule);
                         assignedId = ipx.Backup.ID;
                     }
+
+                    if (globalOptions == GlobalOptionsImport.Apply)
+                        ApplyGlobalOptions(ipx.GlobalSettings);
                 }
 
                 return new ImportBackupOutputDto(assignedId, null);
@@ -217,6 +238,110 @@ public class BackupListService(Connection connection) : IBackupListService
             connection.LogError("", "Failed to import backup", ex);
             throw new ServerErrorException($"Failed to import backup: {ex.Message}");
         }
+    }
+
+    /// <summary>
+    /// What an import does with the global advanced options in the configuration
+    /// </summary>
+    private enum GlobalOptionsImport
+    {
+        /// <summary>The options are not used</summary>
+        Ignore,
+        /// <summary>The options the backup does not set itself are added to the backup</summary>
+        Merge,
+        /// <summary>The options are set as global options of this server</summary>
+        Apply
+    }
+
+    /// <summary>
+    /// Parses the global_options value of an import
+    /// </summary>
+    /// <param name="value">The value, or null for the default</param>
+    /// <returns>What to do with the global options</returns>
+    private static GlobalOptionsImport ParseGlobalOptionsImport(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value))
+            return GlobalOptionsImport.Ignore;
+        if (Enum.TryParse<GlobalOptionsImport>(value, true, out var result) && Enum.IsDefined(result) && !int.TryParse(value, out _))
+            return result;
+        throw new BadRequestException($"Invalid value for global_options: {value}");
+    }
+
+    /// <summary>
+    /// Adds the global options to the backup's settings. An option the backup sets itself keeps the
+    /// backup's value, as it does when the backup runs with the global options of a server.
+    /// </summary>
+    /// <param name="backup">The imported backup</param>
+    /// <param name="globalSettings">The global options from the configuration</param>
+    private static void MergeGlobalOptions(Backup backup, IEnumerable<Duplicati.Server.Serialization.Interface.ISetting>? globalSettings)
+    {
+        static string OptionName(string name) => name.StartsWith("--", StringComparison.Ordinal) ? name.Substring(2) : name;
+
+        var settings = (backup.Settings ?? []).ToList();
+        var names = settings.Select(x => OptionName(x.Name)).ToHashSet();
+        foreach (var setting in globalSettings ?? [])
+            if (!string.IsNullOrWhiteSpace(setting.Name) && names.Add(OptionName(setting.Name)))
+                settings.Add(new Setting { Name = setting.Name, Value = setting.Value, Filter = setting.Filter ?? string.Empty });
+
+        backup.Settings = settings.ToArray();
+    }
+
+    /// <summary>
+    /// Sets the global options as global options of this server. An option the server already has
+    /// gets the imported value; the other global options of the server are kept.
+    /// </summary>
+    /// <param name="globalSettings">The global options from the configuration</param>
+    private void ApplyGlobalOptions(IEnumerable<Duplicati.Server.Serialization.Interface.ISetting>? globalSettings)
+    {
+        var imported = (globalSettings ?? [])
+            .Where(x => !string.IsNullOrWhiteSpace(x.Name) && x.Name.StartsWith("--", StringComparison.Ordinal))
+            .ToList();
+        if (imported.Count == 0)
+            return;
+
+        var settings = connection.Settings.ToList();
+        foreach (var setting in imported)
+        {
+            var existing = settings.FirstOrDefault(x => string.Equals(x.Name, setting.Name, StringComparison.OrdinalIgnoreCase));
+            if (existing == null)
+                settings.Add(new Setting { Name = setting.Name, Value = setting.Value, Filter = setting.Filter ?? string.Empty });
+            else
+                existing.Value = setting.Value;
+        }
+
+        connection.Settings = settings.ToArray();
+    }
+
+    /// <summary>
+    /// Expands the %VAR% environment variables in a value with the environment of the server
+    /// </summary>
+    /// <param name="value">The value</param>
+    /// <returns>The expanded value</returns>
+    private static string ExpandValue(string value)
+        => string.IsNullOrEmpty(value) ? value : Environment.ExpandEnvironmentVariables(value);
+
+    /// <summary>
+    /// Expands the %VAR% environment variables in an imported configuration with the environment of
+    /// the server, so an exported configuration can be used as a template. Only the %VAR% syntax is
+    /// expanded, so a $ in a password or a URL is never changed, and a variable that is not defined
+    /// is left as it is.
+    /// </summary>
+    /// <param name="backup">The imported backup</param>
+    private static void ExpandEnvironmentVariables(Backup backup)
+    {
+        static string Expand(string value) => ExpandValue(value);
+
+        backup.Name = Expand(backup.Name);
+        backup.Description = Expand(backup.Description);
+        backup.TargetURL = Expand(backup.TargetURL);
+        if (backup.Sources != null)
+            backup.Sources = backup.Sources.Select(Expand).ToArray();
+        foreach (var setting in backup.Settings ?? [])
+            setting.Value = Expand(setting.Value);
+        foreach (var filter in backup.Filters ?? [])
+            filter.Expression = Expand(filter.Expression);
+        foreach (var target in backup.AdditionalTargetURLs ?? [])
+            target.TargetUrl = Expand(target.TargetUrl);
     }
 
     /// <inheritdoc/>
@@ -257,7 +382,7 @@ public class BackupListService(Connection connection) : IBackupListService
                 }
                 ,
                 "nextrun" => x => x.Schedule?.Time,
-                "schedule" => x => string.IsNullOrWhiteSpace(x.Schedule?.Repeat),
+                "schedule" => x => string.IsNullOrWhiteSpace(x.Schedule?.Repeat) && string.IsNullOrWhiteSpace(x.Backup.RunAfterBackupID),
                 "backend" => x => Library.Utility.Utility.GuessScheme(x.Backup.TargetURL),
                 "sourcesize" => x =>
                 {
@@ -312,7 +437,11 @@ public class BackupListService(Connection connection) : IBackupListService
 
         var all = backups.Select(n =>
         {
-            // Mask passwords in target URLs, sources and settings, same as the single-backup GET
+            // The list of jobs is read without the secondary destinations, which the restore page offers
+            if (!n.IsTemporary && long.TryParse(n.ID, out var backupId))
+                n.AdditionalTargetURLs = connection.GetBackupTargetUrls(backupId);
+
+            // Mask passwords in target URLs, their options, sources and settings, same as the single-backup GET
             n.MaskSensitiveInformation();
             return new
             {
@@ -351,6 +480,8 @@ public class BackupListService(Connection connection) : IBackupListService
                 ConnectionStringID = x.Backup.ConnectionStringID,
                 OperationType = x.Backup.OperationType,
                 Enabled = x.Backup.Enabled,
+                RunAfterBackupID = x.Backup.RunAfterBackupID,
+                RunAfterCondition = x.Backup.RunAfterCondition,
                 DBPath = x.Backup.DBPath,
                 DBPathExists = File.Exists(x.Backup.DBPath),
                 Tags = x.Backup.Tags,

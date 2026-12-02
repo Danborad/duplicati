@@ -18,6 +18,7 @@
 // LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING 
 // FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER 
 // DEALINGS IN THE SOFTWARE.
+using Duplicati.Library.RestAPI;
 using Duplicati.Library.Utility;
 using Duplicati.Server;
 using Duplicati.Server.Database;
@@ -36,9 +37,14 @@ public class BackupPutDelete : IEndpointV1
             => ExecutePut(GetBackup(connection, id), connection, input))
             .RequireAuthorization();
 
-        group.MapDelete("/backup/{id}", ([FromServices] Connection connection, [FromServices] ISchedulerService schedulerService, [FromServices] IQueueRunnerService queueRunnerService, [FromServices] LiveControls liveControls, [FromServices] IHttpContextAccessor httpContextAccessor, [FromRoute] string id, [FromQuery(Name = "delete-remote-files")] bool? delete_remote_files, [FromQuery(Name = "delete-local-db")] bool? delete_local_db, [FromQuery] bool? force) =>
+        group.MapDelete("/backup/{id}", ([FromServices] Connection connection, [FromServices] ISchedulerService schedulerService, [FromServices] IQueueRunnerService queueRunnerService, [FromServices] LiveControls liveControls, [FromServices] IHttpContextAccessor httpContextAccessor, [FromRoute] string id, [FromQuery(Name = "delete-remote-files")] bool? delete_remote_files, [FromQuery(Name = "delete-local-db")] bool? delete_local_db, [FromQuery] bool? force, [FromQuery(Name = RemoteDestinationDelete.QueryParameter)] string[]? remote_destinations) =>
         {
-            var res = ExecuteDelete(GetBackup(connection, id), schedulerService, queueRunnerService, liveControls, delete_remote_files ?? false, delete_local_db, force ?? false);
+            var backup = GetBackup(connection, id);
+            // The destinations are checked before a running task of the job is stopped
+            // The binding gives an empty list when the parameter is left out, which is not the same as naming no destination
+            var named = httpContextAccessor.HttpContext?.Request.Query.ContainsKey(RemoteDestinationDelete.QueryParameter) == true;
+            var destinations = RemoteDestinationDelete.Resolve(backup, named ? remote_destinations ?? [] : null, delete_remote_files);
+            var res = ExecuteDelete(backup, schedulerService, queueRunnerService, liveControls, delete_remote_files ?? false, delete_local_db, force ?? false, destinations);
             if (res.Status != "OK" && httpContextAccessor.HttpContext != null)
                 httpContextAccessor.HttpContext.Response.StatusCode = 500;
             return res;
@@ -56,34 +62,36 @@ public class BackupPutDelete : IEndpointV1
         if (input.Backup == null)
             throw new BadRequestException("No backup data found in request body");
 
-        var filters = input.Backup.Filters ?? Array.Empty<Dto.BackupAndScheduleInputDto.FilterInputDto>();
-        var settings = input.Backup.Settings ?? Array.Empty<Dto.BackupAndScheduleInputDto.SettingInputDto>();
 
         try
         {
             var backup = new Server.Database.Backup()
             {
                 ID = existing.ID,
-                Name = input.Backup.Name,
-                Description = input.Backup.Description,
-                Tags = input.Backup.Tags,
-                TargetURL = input.Backup.TargetURL,
+                Name = input.Backup.Name ?? existing.Name,
+                Description = input.Backup.Description ?? existing.Description,
+                Tags = input.Backup.Tags ?? existing.Tags,
+                TargetURL = input.Backup.TargetURL ?? existing.TargetURL,
                 ConnectionStringID = input.Backup.ConnectionStringID,
-                OperationType = input.Backup.OperationType,
+                OperationType = input.Backup.OperationType ?? existing.OperationType,
                 Enabled = input.Backup.Enabled ?? existing.Enabled,
-                Sources = input.Backup.Sources,
-                Settings = settings.Select(x => new Setting()
+                RunAfterBackupID = input.Backup.HasRunAfterBackupID
+                    ? (string.IsNullOrWhiteSpace(input.Backup.RunAfterBackupID) ? null : input.Backup.RunAfterBackupID)
+                    : existing.RunAfterBackupID,
+                RunAfterCondition = input.Backup.RunAfterCondition ?? existing.RunAfterCondition,
+                Sources = input.Backup.Sources ?? existing.Sources,
+                Settings = input.Backup.Settings?.Select(x => (Server.Serialization.Interface.ISetting)new Setting()
                 {
                     Name = x.Name,
                     Value = x.Value,
                     Filter = x.Filter
-                }).ToArray(),
-                Filters = filters.Select(x => new Filter()
+                }).ToArray() ?? existing.Settings,
+                Filters = input.Backup.Filters?.Select(x => (Server.Serialization.Interface.IFilter)new Filter()
                 {
                     Order = x.Order,
                     Include = x.Include,
                     Expression = x.Expression
-                }).ToArray(),
+                }).ToArray() ?? existing.Filters,
                 Metadata = input.Backup.Metadata,
                 AdditionalTargetURLs = input.Backup.AdditionalTargetURLs?.Select(x => new TargetUrlEntry
                 {
@@ -93,20 +101,35 @@ public class BackupPutDelete : IEndpointV1
                     Interval = x.Interval,
                     ConnectionStringID = x.ConnectionStringID,
                     Options = x.Options
-                }).ToList() ?? new List<TargetUrlEntry>()
+                }).ToList<ITargetUrlEntry>() ?? existing.AdditionalTargetURLs?.ToList() ?? new List<ITargetUrlEntry>()
             };
 
             var connectionStrings = connection.GetConnectionStrings().ToDictionary(x => x.ID, x => x.BaseUrl);
-            var schedule = input.Schedule == null ? null : new Schedule()
+            // A schedule, or a schedule field, that the client left out keeps its current value
+            var existingScheduleId = connection.GetScheduleIDsFromTags(["ID=" + existing.ID]).FirstOrDefault(-1);
+            var existingSchedule = existingScheduleId < 0 ? null : connection.GetSchedule(existingScheduleId);
+            ISchedule? schedule;
+            if (!input.HasSchedule)
+                schedule = existingSchedule;
+            else if (input.Schedule == null)
+                schedule = null;
+            else
             {
-                ID = input.Schedule.ID,
-                Tags = input.Schedule.Tags,
-                Time = input.Schedule.Time ?? new DateTime(0),
-                Repeat = input.Schedule.Repeat,
-                LastRun = input.Schedule.LastRun ?? new DateTime(0),
-                Rule = input.Schedule.Rule,
-                AllowedDays = input.Schedule.AllowedDays
-            };
+                var updated = new Schedule()
+                {
+                    ID = input.Schedule.ID,
+                    Tags = input.Schedule.Tags,
+                    Time = input.Schedule.Time ?? existingSchedule?.Time ?? new DateTime(0),
+                    Repeat = input.Schedule.Repeat ?? existingSchedule?.Repeat,
+                    LastRun = input.Schedule.LastRun ?? new DateTime(0),
+                    Rule = input.Schedule.Rule
+                };
+                // The days are stored in Rule, and setting AllowedDays to null removes them from it
+                var allowedDays = input.Schedule.AllowedDays ?? existingSchedule?.AllowedDays;
+                if (allowedDays != null)
+                    updated.AllowedDays = allowedDays;
+                schedule = updated;
+            }
 
             if (backup.IsTemporary && !existing.IsTemporary)
                 throw new BadRequestException("Cannot update a temporary backup with a non-temporary backup");
@@ -133,7 +156,7 @@ public class BackupPutDelete : IEndpointV1
         }
     }
 
-    private static Dto.DeleteBackupOutputDto ExecuteDelete(IBackup backup, ISchedulerService schedulerService, IQueueRunnerService queueRunnerService, LiveControls liveControls, bool delete_remote_files, bool? delete_local_db, bool force)
+    private static Dto.DeleteBackupOutputDto ExecuteDelete(IBackup backup, ISchedulerService schedulerService, IQueueRunnerService queueRunnerService, LiveControls liveControls, bool delete_remote_files, bool? delete_local_db, bool force, IReadOnlyList<string>? remote_destinations)
     {
         try
         {
@@ -179,7 +202,9 @@ public class BackupPutDelete : IEndpointV1
         var extra = new Dictionary<string, string?>();
         if (delete_local_db.HasValue)
             extra["delete-local-db"] = delete_local_db.Value.ToString();
-        if (delete_remote_files)
+        if (remote_destinations != null)
+            extra[RemoteDestinationDelete.TaskOption] = string.Join(",", remote_destinations);
+        else if (delete_remote_files)
             extra["delete-remote-files"] = "true";
 
         return new Dto.DeleteBackupOutputDto("OK", null, queueRunnerService.AddTask(Runner.CreateDeleteTask(backup, extra, (_) => schedulerService.Reschedule())));

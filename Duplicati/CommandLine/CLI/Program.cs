@@ -50,13 +50,17 @@ namespace Duplicati.CommandLine
 
             Library.UsageReporter.Reporter.Initialize();
             FROM_COMMANDLINE = true;
+            // Ctrl+C stops the operation cleanly instead of killing the process in the middle of it
+            var cancelKeyHandler = new CancelKeyHandler(Console.Error);
             try
             {
                 CrashlogHelper.OnUnobservedTaskException += LogUnobservedTaskExceptions;
-                return RunCommandLine(Console.Out, Console.Error, c => { }, args, rejectUnsupportedOptions: true);
+                Console.CancelKeyPress += cancelKeyHandler.OnCancelKeyPress;
+                return RunCommandLine(Console.Out, Console.Error, cancelKeyHandler.Track, args, rejectUnsupportedOptions: true);
             }
             finally
             {
+                Console.CancelKeyPress -= cancelKeyHandler.OnCancelKeyPress;
                 Library.UsageReporter.Reporter.ShutDown();
                 CrashlogHelper.OnUnobservedTaskException -= LogUnobservedTaskExceptions;
             }
@@ -102,6 +106,8 @@ namespace Duplicati.CommandLine
                         ["test-filters"] = Commands.TestFilters,
                         ["test-filter"] = Commands.TestFilters,
                         ["affected"] = Commands.Affected,
+                        ["list-restore-volumes"] = Commands.ListRestoreVolumes,
+                        ["unfreeze"] = Commands.Unfreeze,
                         ["vacuum"] = Commands.Vacuum,
                         ["set-locks"] = Commands.SetLocks,
                         ["setlocks"] = Commands.SetLocks,
@@ -169,25 +175,17 @@ namespace Duplicati.CommandLine
             var options = tmpparsed.Item1;
             var filter = tmpparsed.Item2;
 
-            if (rejectUnsupportedOptions)
+            // The options of this tool, such as --quiet-console, are handled here and not by the controller.
+            // When rejecting, only the typed options count; the ones read from a parameters file below keep the warning
+            var toolOptions = new HashSet<string>(SupportedOptions.SelectMany(x => (x.Aliases ?? []).Append(x.Name)), StringComparer.OrdinalIgnoreCase);
+            var typedOptions = rejectUnsupportedOptions ? new HashSet<string>(options.Keys, StringComparer.OrdinalIgnoreCase) : null;
+            var outerSetup = setup;
+            setup = c =>
             {
-                // Only the typed options; the ones read from a parameters file below keep the warning.
-                // The options of this tool are handled here, so they are never rejected
-                var typedOptions = new HashSet<string>(options.Keys, StringComparer.OrdinalIgnoreCase);
-                foreach (var arg in SupportedOptions)
-                {
-                    typedOptions.Remove(arg.Name);
-                    foreach (var alias in arg.Aliases ?? [])
-                        typedOptions.Remove(alias);
-                }
-
-                var outerSetup = setup;
-                setup = c =>
-                {
-                    c.RejectUnsupportedOptions = typedOptions;
-                    outerSetup(c);
-                };
-            }
+                c.OptionsHandledByCaller = toolOptions;
+                c.RejectUnsupportedOptions = typedOptions;
+                outerSetup(c);
+            };
 
             verboseErrors = Library.Utility.Utility.ParseBoolOption(options, "debug-output");
 
@@ -272,6 +270,12 @@ namespace Duplicati.CommandLine
                 outwriter.WriteLine("Input options: ");
                 foreach (var n in options)
                     outwriter.WriteLine("{0}: {1}", n.Key, n.Value);
+                outwriter.WriteLine();
+
+                // --include and --exclude are taken out of the options and into the filter, so they are listed here
+                outwriter.WriteLine("Input filters: ");
+                foreach (var f in FilterExpression.Serialize(filter))
+                    outwriter.WriteLine("\t{0}", f);
                 outwriter.WriteLine();
             }
 

@@ -31,7 +31,7 @@ backupApp.controller('StateController', function($scope, $timeout, ServerStatus,
 
             if ($scope.state.lastPgEvent.Phase == 'Backup_ProcessingFiles' || $scope.state.lastPgEvent.Phase == 'Restore_DownloadingRemoteFiles') {
                 if ($scope.state.lastPgEvent.StillCounting) {
-                    text = gettextCatalog.getString('Counting ({{files}} files found, {{size}})', { files: $scope.state.lastPgEvent.TotalFileCount, size: AppUtils.formatSizeString($scope.state.lastPgEvent.TotalFileSize) });
+                    text = gettextCatalog.getString('Counting ({{files}} files found, {{size}})', { files: AppUtils.formatCount($scope.state.lastPgEvent.TotalFileCount), size: AppUtils.formatSizeString($scope.state.lastPgEvent.TotalFileSize) });
                     pg = 0;
                 } else {
                     var unaccountedbytes = ($scope.state.lastPgEvent.CurrentFilecomplete) ? 0 : $scope.state.lastPgEvent.CurrentFileoffset;
@@ -52,7 +52,7 @@ backupApp.controller('StateController', function($scope, $timeout, ServerStatus,
                     var restoring_text = $scope.state.lastPgEvent.Phase == 'Restore_DownloadingRemoteFiles' ? 'Restoring: ' : '';
 
                     // Finally construct the whole text
-                    text = gettextCatalog.getString(restoring_text + '{{files}} files ({{size}}) to go {{speed_txt}}', { files: filesleft, size: AppUtils.formatSizeString(sizeleft), speed_txt: speed_txt});
+                    text = gettextCatalog.getString(restoring_text + '{{files}} files ({{size}}) to go {{speed_txt}}', { files: AppUtils.formatCount(filesleft), size: AppUtils.formatSizeString(sizeleft), speed_txt: speed_txt});
                 }
             }
             else if ($scope.state.lastPgEvent.Phase == 'Backup_Finalize' || $scope.state.lastPgEvent.Phase == 'Backup_WaitForUpload')
@@ -79,7 +79,7 @@ backupApp.controller('StateController', function($scope, $timeout, ServerStatus,
                     pg = $scope.state.lastPgEvent.OverallProgress > 0 ? $scope.state.lastPgEvent.OverallProgress : 0;
 
                     var speed_txt = ($scope.state.lastPgEvent.BackendSpeed < 0) ? "" : " at "+AppUtils.formatSizeString($scope.state.lastPgEvent.BackendSpeed)+"/s";
-                    text = gettextCatalog.getString('Synchronizing remote destination: {{files}} files ({{size}}) to go{{speed_txt}}', { files: filesleft, size: AppUtils.formatSizeString(sizeleft), speed_txt: speed_txt});
+                    text = gettextCatalog.getString('Synchronizing remote destination: {{files}} files ({{size}}) to go{{speed_txt}}', { files: AppUtils.formatCount(filesleft), size: AppUtils.formatSizeString(sizeleft), speed_txt: speed_txt});
                 }
             }
             else if ($scope.state.lastPgEvent.OverallProgress > 0) {
@@ -101,6 +101,9 @@ backupApp.controller('StateController', function($scope, $timeout, ServerStatus,
         var taskId = $scope.activeTaskID;
         var txt = $scope.state.lastPgEvent == null ? '' : ($scope.state.lastPgEvent.Phase || '');
 
+        // The tasks waiting behind this one can be removed with it, so they do not start one by one
+        var waiting = ($scope.state.schedulerQueueIds || []).length;
+
         function handleClick(ix) {
             if (ix == 0)
             {
@@ -111,14 +114,27 @@ backupApp.controller('StateController', function($scope, $timeout, ServerStatus,
                 AppService.post('/task/' + taskId + '/abort');
                 $scope.StopReqId = taskId;
             }
+            else if (ix == 2 && waiting > 0) {
+                AppService.post('/tasks/stop');
+                $scope.StopReqId = taskId;
+            }
         };
+
+        var buttons = [gettextCatalog.getString("Stop after the current file"), gettextCatalog.getString("Terminate")];
+        if (waiting > 0)
+            buttons.push(gettextCatalog.getString("Stop and remove the waiting tasks"));
+        buttons.push(gettextCatalog.getString("Cancel"));
+
+        var waitingText = waiting > 0
+            ? ' ' + gettextCatalog.getPlural(waiting, "One more task is waiting to run, and can be removed from the queue.", "{{$count}} more tasks are waiting to run, and can be removed from the queue.", {})
+            : '';
 
         if (txt.indexOf('Backup_') == 0)
         {
             DialogService.dialog(
                 gettextCatalog.getString("Stop running backup"),
-                gettextCatalog.getString("You can stop the backup after any file uploads currently in progress have finished. If you terminate the backup, the next run will need to recover from a failed backup."),
-                [gettextCatalog.getString("Stop after the current file"), gettextCatalog.getString("Terminate"), gettextCatalog.getString("Cancel")],
+                gettextCatalog.getString("You can stop the backup after any file uploads currently in progress have finished. If you terminate the backup, the next run will need to recover from a failed backup.") + waitingText,
+                buttons,
                 handleClick
             );
         }
@@ -126,8 +142,8 @@ backupApp.controller('StateController', function($scope, $timeout, ServerStatus,
         {
             DialogService.dialog(
                 gettextCatalog.getString("Stop running task"),
-                gettextCatalog.getString("You can stop the task immediately, or allow the process to continue its current file and then stop. If you terminate the task, the backup could be left in an inconsistent state."),
-                [gettextCatalog.getString("Stop after the current file"), gettextCatalog.getString("Terminate"), gettextCatalog.getString("Cancel")],
+                gettextCatalog.getString("You can stop the task immediately, or allow the process to continue its current file and then stop. If you terminate the task, the backup could be left in an inconsistent state.") + waitingText,
+                buttons,
                 handleClick
             );
         }

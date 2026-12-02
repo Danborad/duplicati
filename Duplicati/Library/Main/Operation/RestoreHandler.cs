@@ -248,7 +248,7 @@ namespace Duplicati.Library.Main.Operation
                 {
                     if (string.IsNullOrWhiteSpace(dbpath))
                         throw new InvalidOperationException("Unexpected empty database path");
-                    db = await LocalRestoreDatabase.CreateAsync(dbpath, null, m_result.TaskControl.ProgressToken)
+                    db = await LocalRestoreDatabase.CreateAsync(dbpath, null, m_result.TaskControl.ProgressToken, m_options.RestoreTempTablesOnDisk)
                         .ConfigureAwait(false);
 
                     // A partially recreated database, such as the one rebuilt with the paths only to
@@ -267,21 +267,59 @@ namespace Duplicati.Library.Main.Operation
                     Logging.Log.WriteInformationMessage(LOGTAG, "NoLocalDatabase", "No local database, building a temporary database");
                     tmpdb = new TempFile();
                     var filelistfilter = GetNumberedFilelistFilterDelegate(time, versions);
-                    db = await LocalRestoreDatabase.CreateAsync(tmpdb, null, m_result.TaskControl.ProgressToken)
+                    db = await LocalRestoreDatabase.CreateAsync(tmpdb, null, m_result.TaskControl.ProgressToken, m_options.RestoreTempTablesOnDisk)
                         .ConfigureAwait(false);
-                    m_result.RecreateDatabaseResults = new RecreateDatabaseResults(m_result);
-                    using (new Logging.Timer(LOGTAG, "RecreateTempDbForRestore", "Recreate temporary database for restore"))
-                        await new RecreateDatabaseHandler(m_options, (RecreateDatabaseResults)m_result.RecreateDatabaseResults)
-                            .DoRunAsync(backendManager, db, false, filter, filelistfilter, null)
-                            .ConfigureAwait(false);
+
+                    // The database is built with only what the restore reads, unless that is turned off.
+                    // The legacy restore patches files from the block volumes the recreate downloads,
+                    // so it needs the recreate
+                    var directRestore = false;
+                    if (!m_options.DisableFastDirectRestore && !m_options.RestoreLegacy)
+                    {
+                        Restore.DirectRestoreDatabaseBuilder.Outcome outcome;
+                        using (new Logging.Timer(LOGTAG, "BuildTempDbForDirectRestore", "Build temporary database for direct restore"))
+                            outcome = await new Restore.DirectRestoreDatabaseBuilder(m_options, m_result)
+                                .RunAsync(backendManager, db, filter, time, versions)
+                                .ConfigureAwait(false);
+
+                        if (outcome == Restore.DirectRestoreDatabaseBuilder.Outcome.Stopped)
+                        {
+                            // The database is not complete, so there is nothing to restore from
+                            Logging.Log.WriteInformationMessage(LOGTAG, "RestoreStopped", "Restore stopped on request after restoring {0} files", m_result.RestoredFiles);
+                            m_result.EndTime = DateTime.UtcNow;
+                            return;
+                        }
+
+                        directRestore = outcome == Restore.DirectRestoreDatabaseBuilder.Outcome.Completed;
+                        if (!directRestore)
+                        {
+                            // The remote files could not be used, so the recreate starts from an empty database
+                            await db.DisposeAsync().ConfigureAwait(false);
+                            db = null;
+                            tmpdb.Dispose();
+                            tmpdb = new TempFile();
+                            db = await LocalRestoreDatabase.CreateAsync(tmpdb, null, m_result.TaskControl.ProgressToken, m_options.RestoreTempTablesOnDisk)
+                                .ConfigureAwait(false);
+                        }
+                    }
+
+                    if (!directRestore)
+                    {
+                        m_result.RecreateDatabaseResults = new RecreateDatabaseResults(m_result);
+                        using (new Logging.Timer(LOGTAG, "RecreateTempDbForRestore", "Recreate temporary database for restore"))
+                            await new RecreateDatabaseHandler(m_options, (RecreateDatabaseResults)m_result.RecreateDatabaseResults)
+                                .DoRunAsync(backendManager, db, false, filter, filelistfilter, null)
+                                .ConfigureAwait(false);
+                    }
 
                     if (!m_options.SkipMetadata)
                         await ApplyStoredMetadataAsync(m_options, new RestoreHandlerMetadataStorage(), restoreDestination, false, m_result, m_result.TaskControl.ProgressToken);
 
                     //If we have --version set, we need to adjust, as the db has only the required versions
                     //TODO: Bit of a hack to set options that way
+                    // The direct restore database has only the newest of the selected versions
                     if (versions != null && versions.Length > 0)
-                        m_options.RawOptions["version"] = string.Join(",", Enumerable.Range(0, versions.Length).Select(x => x.ToString()));
+                        m_options.RawOptions["version"] = string.Join(",", Enumerable.Range(0, directRestore ? 1 : versions.Length).Select(x => x.ToString()));
                 }
 
                 // Resolve the backup version index (0 = newest) and timestamp (UTC) for the
@@ -542,6 +580,9 @@ namespace Duplicati.Library.Main.Operation
             private readonly IRestoreDestinationProvider _inner;
             private readonly string _targetDestination;
 
+            /// <summary>The destination the restore of the version writes to</summary>
+            public IRestoreDestinationProvider Inner => _inner;
+
             public VersionedRestoreDestinationProvider(IRestoreDestinationProvider inner, string targetDestination)
             {
                 _inner = inner;
@@ -566,6 +607,24 @@ namespace Duplicati.Library.Main.Operation
             public IList<string> GetPriorityFiles() => _inner.GetPriorityFiles();
             public void Dispose() => _inner.Dispose();
         }
+
+        /// <summary>
+        /// The destination as a receiver of the restore selection, looking through the wrapper of a
+        /// restore of several versions, or null when it does not take the selection
+        /// </summary>
+        /// <param name="restoreDestination">The destination</param>
+        /// <returns>The receiver, or null</returns>
+        private static IRestoreSelectionReceiver? AsSelectionReceiver(IRestoreDestinationProvider restoreDestination)
+            => (restoreDestination is VersionedRestoreDestinationProvider versioned ? versioned.Inner : restoreDestination) as IRestoreSelectionReceiver;
+
+        /// <summary>
+        /// The destination as one that can give its files another name, looking through the wrapper of a
+        /// restore of several versions, or null when it cannot
+        /// </summary>
+        /// <param name="restoreDestination">The destination</param>
+        /// <returns>The renamer, or null</returns>
+        internal static IRestoreFileRenamer? AsFileRenamer(IRestoreDestinationProvider restoreDestination)
+            => (restoreDestination is VersionedRestoreDestinationProvider versioned ? versioned.Inner : restoreDestination) as IRestoreFileRenamer;
 
         /// <summary>
         /// A selected fileset: its database ID, its timestamp, and its version index (position
@@ -929,8 +988,10 @@ namespace Duplicati.Library.Main.Operation
 
             // Prepare the block and file list and create the directory structure
             m_result.OperationProgressUpdater.UpdatePhase(OperationPhase.Restore_CreateFileList);
+            // The blocks of each file are read from the database as the file is restored, so the
+            // list of every block to restore and its progress tables are not built (#7538)
             using (new Logging.Timer(LOGTAG, "PrepareBlockList", "PrepareBlockList"))
-                await PrepareBlockAndFileListAsync(database, m_options, filter, restoreDestination, m_result, m_restoredHashesTable)
+                await PrepareBlockAndFileListAsync(database, m_options, filter, restoreDestination, m_result, m_restoredHashesTable, buildBlockList: false)
                     .ConfigureAwait(false);
             m_result.OperationProgressUpdater.UpdatePhase(OperationPhase.Restore_CreateTargetFolders);
             using (new Logging.Timer(LOGTAG, "CreateDirectory", "CreateDirectory"))
@@ -1207,7 +1268,7 @@ namespace Duplicati.Library.Main.Operation
             //Figure out what files are to be patched, and what blocks are needed
             m_result.OperationProgressUpdater.UpdatePhase(OperationPhase.Restore_CreateFileList);
             using (new Logging.Timer(LOGTAG, "PrepareBlockList", "PrepareBlockList"))
-                await PrepareBlockAndFileListAsync(database, m_options, filter, restoreDestination, m_result, m_restoredHashesTable)
+                await PrepareBlockAndFileListAsync(database, m_options, filter, restoreDestination, m_result, m_restoredHashesTable, buildBlockList: true)
                     .ConfigureAwait(false);
 
             //Make the entire output setup
@@ -1286,7 +1347,7 @@ namespace Duplicati.Library.Main.Operation
                         }
 
                         using (tmpfile)
-                        using (var blocks = new BlockVolumeReader(GetCompressionModule(name), tmpfile, m_options))
+                        using (var blocks = new BlockVolumeReader(GetCompressionModule(name), tmpfile, m_options, name))
                             await PatchWithBlocklistAsync(database, blocks, m_options, m_result, m_blockbuffer, metadatastorage, restoreDestination, cancellationToken)
                                 .ConfigureAwait(false);
                     }
@@ -1722,7 +1783,21 @@ namespace Duplicati.Library.Main.Operation
             await blockmarker.CommitAsync(result.TaskControl.ProgressToken).ConfigureAwait(false);
         }
 
-        private async Task PrepareBlockAndFileListAsync(LocalRestoreDatabase database, Options options, Library.Utility.IFilter? filter, IRestoreDestinationProvider restoreDestination, RestoreResults result, string? restoredHashesTable)
+        /// <summary>
+        /// Prepares the list of files to restore and sets their target paths
+        /// </summary>
+        /// <param name="database">The restore database</param>
+        /// <param name="options">The options of the restore</param>
+        /// <param name="filter">The filter of the files to restore</param>
+        /// <param name="restoreDestination">The destination to restore to</param>
+        /// <param name="result">The results of the restore</param>
+        /// <param name="restoredHashesTable">The table of the file hashes restored by earlier versions, if any</param>
+        /// <param name="buildBlockList">
+        /// <c>true</c> to also build the list of every block to restore and the tables that track its progress.
+        /// The legacy restore works from that list. The new restore reads the blocks of each file when it restores
+        /// the file, and for a restore of many files the list is a large part of the memory it uses.
+        /// </param>
+        private async Task PrepareBlockAndFileListAsync(LocalRestoreDatabase database, Options options, Library.Utility.IFilter? filter, IRestoreDestinationProvider restoreDestination, RestoreResults result, string? restoredHashesTable, bool buildBlockList)
         {
             // Create a temporary table FILES by selecting the files from fileset that matches a specific operation id
             // Delete all entries from the temp table that are excluded by the filter(s)
@@ -1779,6 +1854,29 @@ namespace Duplicati.Library.Main.Operation
                     }
                 }
 
+                // When --restore-files-modified-after is set, remove the files that were last
+                // modified before the limit, as recorded in the backup, so they are neither
+                // downloaded nor compared with the files already in the restore target.
+                var restoreFilesModifiedAfter = options.RestoreFilesModifiedAfter;
+                if (restoreFilesModifiedAfter.HasValue && c.Item1 > 0)
+                {
+                    using (new Logging.Timer(LOGTAG, "RemoveFilesModifiedBefore", "Removing files modified before the restore time limit"))
+                    {
+                        var removed = await database
+                            .RemoveFilesModifiedBeforeAsync(restoreFilesModifiedAfter.Value, result.TaskControl.ProgressToken)
+                            .ConfigureAwait(false);
+                        if (removed > 0)
+                        {
+                            Logging.Log.WriteVerboseMessage(LOGTAG, "SkippedFilesModifiedBefore", "Skipped {0} file(s) modified before {1}", removed, restoreFilesModifiedAfter.Value.ToLocalTime());
+
+                            // Recompute the file count after removal.
+                            c = await database
+                                .PrepareRestoreFilelistCountAsync(result.TaskControl.ProgressToken)
+                                .ConfigureAwait(false);
+                        }
+                    }
+                }
+
                 result.OperationProgressUpdater.UpdatefileCount(c.Item1, c.Item2, true);
 
                 // If the selection is completely empty (no files, folders, or symlinks),
@@ -1818,6 +1916,51 @@ namespace Duplicati.Library.Main.Operation
                     await database.SetTargetPathsAsync("", "", result.TaskControl.ProgressToken).ConfigureAwait(false);
                     await MapVirtualEntriesToOriginalPathsAsync(database, restoreDestination, result.TaskControl.ProgressToken).ConfigureAwait(false);
                 }
+
+            // With --skip-existing-files, the files that are already in the target are left out
+            // before anything is read for them, so their volumes are not downloaded either (#1966)
+            if (options.SkipExistingFiles)
+                using (new Logging.Timer(LOGTAG, "RemoveExistingFiles", "Removing files that already exist in the target"))
+                {
+                    var existing = new List<long>();
+                    var existingSize = 0L;
+                    await foreach (var (id, targetPath, length) in database.GetFileTargetPathsAsync(result.TaskControl.ProgressToken).ConfigureAwait(false))
+                        if (await restoreDestination.FileExists(targetPath, result.TaskControl.ProgressToken).ConfigureAwait(false))
+                        {
+                            Logging.Log.WriteVerboseMessage(LOGTAG, "SkippedExistingFile", "Keeping the existing file {0}", targetPath);
+                            existing.Add(id);
+                            existingSize += length;
+                        }
+
+                    var removed = await database.RemoveFilesByIdAsync(existing, result.TaskControl.ProgressToken).ConfigureAwait(false);
+                    if (removed > 0)
+                    {
+                        Logging.Log.WriteInformationMessage(LOGTAG, "SkippedExistingFiles", "Skipped {0} file(s) that already exist in the target", removed);
+
+                        // They are left as they are, so they count as the files the restore did not change
+                        result.UnmodifiedFiles += removed;
+                        result.SizeOfUnmodifiedFiles += existingSize;
+                        var c = await database.PrepareRestoreFilelistCountAsync(result.TaskControl.ProgressToken).ConfigureAwait(false);
+                        result.OperationProgressUpdater.UpdatefileCount(c.Item1, c.Item2, true);
+                    }
+                }
+
+            // A destination that has to see the whole selection is given it before any file is written
+            if (AsSelectionReceiver(restoreDestination) is { } selectionReceiver)
+            {
+                var targetPaths = new List<string>();
+                await foreach (var file in database.GetFilesToRestoreAsync(false, result.TaskControl.ProgressToken).ConfigureAwait(false))
+                    targetPaths.Add(file.Path);
+                await selectionReceiver.SetRestoreSelection(targetPaths, result.TaskControl.ProgressToken).ConfigureAwait(false);
+            }
+
+            if (!buildBlockList)
+                return;
+
+            using (new Logging.Timer(LOGTAG, "CreateFilePathIndex", "CreateFilePathIndex"))
+                await database
+                    .CreateFilePathIndexAsync(result.TaskControl.ProgressToken)
+                    .ConfigureAwait(false);
 
             // Create a temporary table BLOCKS that lists all blocks that needs to be recovered
             using (new Logging.Timer(LOGTAG, "FindMissingBlocks", "FindMissingBlocks"))

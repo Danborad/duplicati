@@ -19,6 +19,8 @@
 // FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER 
 // DEALINGS IN THE SOFTWARE.
 
+#nullable enable
+
 using System;
 using System.Collections.Generic;
 using System.Threading;
@@ -26,9 +28,11 @@ using System.Threading.Tasks;
 using Duplicati.Library.Interface;
 using Duplicati.Library.Logging;
 using Duplicati.Library.Main;
+using Duplicati.Library.Main.Operation;
 using Duplicati.Library.Utility;
 using NUnit.Framework;
 using Assert = NUnit.Framework.Legacy.ClassicAssert;
+using StringAssert = NUnit.Framework.Legacy.StringAssert;
 
 namespace Duplicati.UnitTest;
 
@@ -42,7 +46,7 @@ public class SecretProviderHelperTests : BasicSetupHelper
 
         public string Description => "";
 
-        public Dictionary<string, string> Secrets { get; set; } = new();
+        public Dictionary<string, string?> Secrets { get; set; } = new();
 
         public IList<ICommandLineArgument> SupportedCommands => [];
 
@@ -60,9 +64,9 @@ public class SecretProviderHelperTests : BasicSetupHelper
             return Task.CompletedTask;
         }
 
-        public Task<Dictionary<string, string>> ResolveSecretsAsync(IEnumerable<string> keys, CancellationToken cancellationToken)
+        public Task<Dictionary<string, string?>> ResolveSecretsAsync(IEnumerable<string> keys, CancellationToken cancellationToken)
         {
-            var result = new Dictionary<string, string>();
+            var result = new Dictionary<string, string?>();
             foreach (var key in keys)
             {
                 if (!Secrets.TryGetValue(key, out var value))
@@ -83,6 +87,11 @@ public class SecretProviderHelperTests : BasicSetupHelper
         }
     }
 
+    /// <summary>
+    /// Unused persisted folder for these tests
+    /// </summary>
+    private const string persistedFolder = "";
+
     [Test]
     [Category("SecretHelper")]
     public async Task ReplaceSecretsWithDefaultSettingsAsync()
@@ -91,7 +100,7 @@ public class SecretProviderHelperTests : BasicSetupHelper
         secretProvider.Secrets["key1"] = "secret1";
         secretProvider.Secrets["key2"] = "secret2";
 
-        var settings = new Dictionary<string, string>
+        var settings = new Dictionary<string, string?>
         {
             {"key1", "value1"},
             {"key2", "$key2"},
@@ -106,7 +115,7 @@ public class SecretProviderHelperTests : BasicSetupHelper
             new Library.Utility.RelaxedUri("test://host?pass=$key2&user=$key1&other=123")
         };
 
-        await SecretProviderHelper.ApplySecretProviderAsync(argsSys, argsInternal, settings, null, secretProvider, CancellationToken.None);
+        await SecretProviderHelper.ApplySecretProviderAsync(argsSys, argsInternal, settings, persistedFolder, secretProvider, CancellationToken.None);
 
         Assert.AreEqual("value1", settings["key1"]);
         Assert.AreEqual("secret2", settings["key2"]);
@@ -122,7 +131,7 @@ public class SecretProviderHelperTests : BasicSetupHelper
         var secretProvider = new MockedSecretProvider();
         secretProvider.Secrets["key1"] = "secret1";
 
-        var settings = new Dictionary<string, string>();
+        var settings = new Dictionary<string, string?>();
 
         // System.UriBuilder collapses host-less urls with schemes it does not
         // know ("test://?..." becomes "test:/?..."); the replacement must keep
@@ -133,7 +142,7 @@ public class SecretProviderHelperTests : BasicSetupHelper
 
         var argsInternal = Array.Empty<Library.Utility.RelaxedUri>();
 
-        await SecretProviderHelper.ApplySecretProviderAsync(argsSys, argsInternal, settings, null, secretProvider, CancellationToken.None);
+        await SecretProviderHelper.ApplySecretProviderAsync(argsSys, argsInternal, settings, persistedFolder, secretProvider, CancellationToken.None);
 
         Assert.AreEqual("test:///?pass=secret1&other=123", argsSys[0].ToString());
     }
@@ -145,7 +154,7 @@ public class SecretProviderHelperTests : BasicSetupHelper
         var secretProvider = new MockedSecretProvider();
         secretProvider.Secrets["key1"] = "secret1";
 
-        var settings = new Dictionary<string, string>();
+        var settings = new Dictionary<string, string?>();
 
         // The brackets of an IPv6 literal host must survive the round-trip
         // through the relaxed parser, or the re-import into System.Uri fails
@@ -155,7 +164,7 @@ public class SecretProviderHelperTests : BasicSetupHelper
 
         var argsInternal = Array.Empty<Library.Utility.RelaxedUri>();
 
-        await SecretProviderHelper.ApplySecretProviderAsync(argsSys, argsInternal, settings, null, secretProvider, CancellationToken.None);
+        await SecretProviderHelper.ApplySecretProviderAsync(argsSys, argsInternal, settings, persistedFolder, secretProvider, CancellationToken.None);
 
         Assert.AreEqual("http://[::1]:8080/path?pass=secret1&other=123", argsSys[0].ToString());
     }
@@ -168,7 +177,7 @@ public class SecretProviderHelperTests : BasicSetupHelper
         secretProvider.Secrets["key1"] = "secret1";
         secretProvider.Secrets["key/with/slash"] = "secret2";
 
-        var settings = new Dictionary<string, string>
+        var settings = new Dictionary<string, string?>
         {
             {"key1", "value1"},
             {"key2", "$key/with/slash"},
@@ -183,7 +192,7 @@ public class SecretProviderHelperTests : BasicSetupHelper
             new Library.Utility.RelaxedUri("test://host?pass=$key/with/slash&user=$key1&other=123")
         };
 
-        await SecretProviderHelper.ApplySecretProviderAsync(argsSys, argsInternal, settings, null, secretProvider, CancellationToken.None);
+        await SecretProviderHelper.ApplySecretProviderAsync(argsSys, argsInternal, settings, persistedFolder, secretProvider, CancellationToken.None);
 
         Assert.AreEqual("value1", settings["key1"]);
         Assert.AreEqual("secret2", settings["key2"]);
@@ -200,7 +209,7 @@ public class SecretProviderHelperTests : BasicSetupHelper
         secretProvider.Secrets["key1"] = "secret1";
         secretProvider.Secrets["key-with-dash"] = "secret2";
 
-        var settings = new Dictionary<string, string>
+        var settings = new Dictionary<string, string?>
         {
             {"key1", "value1"},
             {"key2", "$key-with-dash"},
@@ -215,7 +224,7 @@ public class SecretProviderHelperTests : BasicSetupHelper
             new Library.Utility.RelaxedUri("test://host?pass=$key-with-dash&user=$key1&other=123")
         };
 
-        await SecretProviderHelper.ApplySecretProviderAsync(argsSys, argsInternal, settings, null, secretProvider, CancellationToken.None);
+        await SecretProviderHelper.ApplySecretProviderAsync(argsSys, argsInternal, settings, persistedFolder, secretProvider, CancellationToken.None);
 
         Assert.AreEqual("value1", settings["key1"]);
         Assert.AreEqual("secret2", settings["key2"]);
@@ -231,7 +240,7 @@ public class SecretProviderHelperTests : BasicSetupHelper
         var secretProvider = new MockedSecretProvider();
         secretProvider.Secrets["key1"] = "secret 1%&+abc";
 
-        var settings = new Dictionary<string, string>
+        var settings = new Dictionary<string, string?>
         {
             {"key1", "$key1"}
         };
@@ -244,7 +253,7 @@ public class SecretProviderHelperTests : BasicSetupHelper
             new Library.Utility.RelaxedUri("test://host?pass=$key1&user=user")
         };
 
-        await SecretProviderHelper.ApplySecretProviderAsync(argsSys, argsInternal, settings, null, secretProvider, CancellationToken.None);
+        await SecretProviderHelper.ApplySecretProviderAsync(argsSys, argsInternal, settings, persistedFolder, secretProvider, CancellationToken.None);
 
         // Check no escaping is done for options
         Assert.AreEqual("secret 1%&+abc", settings["key1"]);
@@ -262,7 +271,7 @@ public class SecretProviderHelperTests : BasicSetupHelper
         secretProvider.Secrets["key1"] = "secret1";
         secretProvider.Secrets["key2"] = "secret2";
 
-        var settings = new Dictionary<string, string>
+        var settings = new Dictionary<string, string?>
         {
             {"key1", "value1"},
             {"key2", "${key2}"},
@@ -278,7 +287,7 @@ public class SecretProviderHelperTests : BasicSetupHelper
             new Library.Utility.RelaxedUri("test://host?pass=${key2}&user=${key1}&other=123"),
         };
 
-        await SecretProviderHelper.ApplySecretProviderAsync(argsSys, argsInternal, settings, null, secretProvider, CancellationToken.None);
+        await SecretProviderHelper.ApplySecretProviderAsync(argsSys, argsInternal, settings, persistedFolder, secretProvider, CancellationToken.None);
 
         Assert.AreEqual("value1", settings["key1"]);
         Assert.AreEqual("secret2", settings["key2"]);
@@ -295,7 +304,7 @@ public class SecretProviderHelperTests : BasicSetupHelper
         secretProvider.Secrets["key1"] = "secret1";
         secretProvider.Secrets["key2"] = "secret2";
 
-        var settings = new Dictionary<string, string>
+        var settings = new Dictionary<string, string?>
         {
             {"key1", "value1"},
             {"key2", ":sec{key2}"},
@@ -311,7 +320,7 @@ public class SecretProviderHelperTests : BasicSetupHelper
             new Library.Utility.RelaxedUri("test://host?pass=:sec{key2}&user=:sec{key1}&other=123"),
         };
 
-        await SecretProviderHelper.ApplySecretProviderAsync(argsSys, argsInternal, settings, null, secretProvider, CancellationToken.None);
+        await SecretProviderHelper.ApplySecretProviderAsync(argsSys, argsInternal, settings, persistedFolder, secretProvider, CancellationToken.None);
 
         Assert.AreEqual("value1", settings["key1"]);
         Assert.AreEqual("secret2", settings["key2"]);
@@ -327,7 +336,7 @@ public class SecretProviderHelperTests : BasicSetupHelper
         var secretProvider = new MockedSecretProvider();
         secretProvider.Secrets["key1"] = "secret1";
 
-        var settings = new Dictionary<string, string>
+        var settings = new Dictionary<string, string?>
         {
             {"key1", "$key1"},
             {SecretProviderHelper.DISABLE_SECRET_PROVIDER_OPTION, "regular"}
@@ -337,7 +346,7 @@ public class SecretProviderHelperTests : BasicSetupHelper
             new Library.Utility.RelaxedUri("test://host?pass=$key1")
         };
 
-        var result = await SecretProviderHelper.ApplySecretProviderAsync([], argsInternal, settings, null, secretProvider, CancellationToken.None);
+        var result = await SecretProviderHelper.ApplySecretProviderAsync([], argsInternal, settings, persistedFolder, secretProvider, CancellationToken.None);
 
         Assert.IsNull(result);
         Assert.AreEqual("$key1", settings["key1"]);
@@ -351,13 +360,13 @@ public class SecretProviderHelperTests : BasicSetupHelper
         var secretProvider = new MockedSecretProvider();
         secretProvider.Secrets["key1"] = "secret1";
 
-        var settings = new Dictionary<string, string>
+        var settings = new Dictionary<string, string?>
         {
             {"key1", "$key1"},
             {SecretProviderHelper.DISABLE_SECRET_PROVIDER_OPTION, "All"}
         };
 
-        var result = await SecretProviderHelper.ApplySecretProviderAsync([], [], settings, null, secretProvider, CancellationToken.None);
+        var result = await SecretProviderHelper.ApplySecretProviderAsync([], [], settings, persistedFolder, secretProvider, CancellationToken.None);
 
         Assert.IsNull(result);
         Assert.AreEqual("$key1", settings["key1"]);
@@ -370,13 +379,13 @@ public class SecretProviderHelperTests : BasicSetupHelper
         var secretProvider = new MockedSecretProvider();
         secretProvider.Secrets["key1"] = "secret1";
 
-        var settings = new Dictionary<string, string>
+        var settings = new Dictionary<string, string?>
         {
             {"key1", "$key1"},
             {SecretProviderHelper.DISABLE_SECRET_PROVIDER_OPTION, "Default"}
         };
 
-        var result = await SecretProviderHelper.ApplySecretProviderAsync([], [], settings, null, secretProvider, CancellationToken.None);
+        var result = await SecretProviderHelper.ApplySecretProviderAsync([], [], settings, persistedFolder, secretProvider, CancellationToken.None);
 
         Assert.AreSame(secretProvider, result);
         Assert.AreEqual("secret1", settings["key1"]);
@@ -388,7 +397,7 @@ public class SecretProviderHelperTests : BasicSetupHelper
     {
         foreach (var mode in new[] { "Default", "All" })
         {
-            var settings = new Dictionary<string, string>
+            var settings = new Dictionary<string, string?>
             {
                 {SecretProviderHelper.DISABLE_SECRET_PROVIDER_OPTION, mode}
             };
@@ -402,26 +411,26 @@ public class SecretProviderHelperTests : BasicSetupHelper
     public void GetDisableModeMapsLegacyOption()
     {
         Assert.AreEqual(SecretProviderHelper.DisableSecretProviderMode.None,
-            SecretProviderHelper.GetDisableMode(new Dictionary<string, string>()));
+            SecretProviderHelper.GetDisableMode(new Dictionary<string, string?>()));
 
         Assert.AreEqual(SecretProviderHelper.DisableSecretProviderMode.Regular,
-            SecretProviderHelper.GetDisableMode(new Dictionary<string, string> { { SecretProviderHelper.DISABLE_SECRET_PROVIDER_OPTION, "regular" } }));
+            SecretProviderHelper.GetDisableMode(new Dictionary<string, string?> { { SecretProviderHelper.DISABLE_SECRET_PROVIDER_OPTION, "regular" } }));
 
         Assert.AreEqual(SecretProviderHelper.DisableSecretProviderMode.Default,
-            SecretProviderHelper.GetDisableMode(new Dictionary<string, string> { { SecretProviderHelper.DISABLE_DEFAULT_SECRET_PROVIDER_OPTION, "true" } }));
+            SecretProviderHelper.GetDisableMode(new Dictionary<string, string?> { { SecretProviderHelper.DISABLE_DEFAULT_SECRET_PROVIDER_OPTION, "true" } }));
 
         Assert.AreEqual(SecretProviderHelper.DisableSecretProviderMode.All,
-            SecretProviderHelper.GetDisableMode(new Dictionary<string, string> {
+            SecretProviderHelper.GetDisableMode(new Dictionary<string, string?> {
                 { SecretProviderHelper.DISABLE_DEFAULT_SECRET_PROVIDER_OPTION, "true" },
                 { SecretProviderHelper.DISABLE_SECRET_PROVIDER_OPTION, "regular" } }));
 
         Assert.AreEqual(SecretProviderHelper.DisableSecretProviderMode.All,
-            SecretProviderHelper.GetDisableMode(new Dictionary<string, string> {
+            SecretProviderHelper.GetDisableMode(new Dictionary<string, string?> {
                 { SecretProviderHelper.DISABLE_DEFAULT_SECRET_PROVIDER_OPTION, "false" },
                 { SecretProviderHelper.DISABLE_SECRET_PROVIDER_OPTION, "all" } }));
 
         Assert.AreEqual(SecretProviderHelper.DisableSecretProviderMode.Default,
-            SecretProviderHelper.GetDisableMode(new Dictionary<string, string> {
+            SecretProviderHelper.GetDisableMode(new Dictionary<string, string?> {
                 { SecretProviderHelper.DISABLE_DEFAULT_SECRET_PROVIDER_OPTION, "true" },
                 { SecretProviderHelper.DISABLE_SECRET_PROVIDER_OPTION, "default" } }));
     }
@@ -433,21 +442,21 @@ public class SecretProviderHelperTests : BasicSetupHelper
         var secretProvider = new MockedSecretProvider();
         secretProvider.Secrets["sec1"] = "secret1";
 
-        var settings = new Dictionary<string, string>
+        var settings = new Dictionary<string, string?>
         {
             {"key1", "!ext{sec1}"}
         };
 
-        var cachedProvider = SecretProviderHelper.WrapWithCache("", secretProvider, SecretProviderHelper.CachingLevel.InMemory, null, "salt", "!ext{}");
+        var cachedProvider = SecretProviderHelper.WrapWithCache("", secretProvider, SecretProviderHelper.CachingLevel.InMemory, persistedFolder, "salt", "!ext{}");
         await cachedProvider.InitializeAsync(new System.Uri("mock://"), CancellationToken.None);
 
-        await SecretProviderHelper.ApplySecretProviderAsync([], [], settings, null, cachedProvider, CancellationToken.None);
+        await SecretProviderHelper.ApplySecretProviderAsync([], [], settings, persistedFolder, cachedProvider, CancellationToken.None);
 
         Assert.AreEqual("secret1", settings["key1"]);
 
         settings["key1"] = "!ext{sec1}";
 
-        await SecretProviderHelper.ApplySecretProviderAsync([], [], settings, null, cachedProvider, CancellationToken.None);
+        await SecretProviderHelper.ApplySecretProviderAsync([], [], settings, persistedFolder, cachedProvider, CancellationToken.None);
 
         Assert.AreEqual("secret1", settings["key1"]);
     }
@@ -459,7 +468,7 @@ public class SecretProviderHelperTests : BasicSetupHelper
         var secretProvider = new MockedSecretProvider();
         secretProvider.Secrets["key1"] = "secret1";
 
-        var settings = new Dictionary<string, string>
+        var settings = new Dictionary<string, string?>
         {
             {"key1", "value1"},
             {"key2", "$key2"},
@@ -473,7 +482,7 @@ public class SecretProviderHelperTests : BasicSetupHelper
             new Library.Utility.RelaxedUri("test://host?pass=$key2&user=$key1&other=123"),
         };
 
-        Assert.ThrowsAsync<UserInformationException>(() => SecretProviderHelper.ApplySecretProviderAsync(argsSys, argsInternal, settings, null, secretProvider, CancellationToken.None));
+        Assert.ThrowsAsync<UserInformationException>(() => SecretProviderHelper.ApplySecretProviderAsync(argsSys, argsInternal, settings, persistedFolder, secretProvider, CancellationToken.None));
     }
 
     [Test]
@@ -484,7 +493,7 @@ public class SecretProviderHelperTests : BasicSetupHelper
         secretProvider.Secrets["key1"] = "secret1";
         secretProvider.Secrets["key2"] = "";
 
-        var settings = new Dictionary<string, string>
+        var settings = new Dictionary<string, string?>
         {
             {"key1", "value1"},
             {"key2", "$key2"},
@@ -498,7 +507,7 @@ public class SecretProviderHelperTests : BasicSetupHelper
             new Library.Utility.RelaxedUri("test://host?pass=$key2&user=$key1&other=123"),
         };
 
-        Assert.ThrowsAsync<InvalidOperationException>(() => SecretProviderHelper.ApplySecretProviderAsync(argsSys, argsInternal, settings, null, secretProvider, CancellationToken.None));
+        Assert.ThrowsAsync<InvalidOperationException>(() => SecretProviderHelper.ApplySecretProviderAsync(argsSys, argsInternal, settings, persistedFolder, secretProvider, CancellationToken.None));
     }
 
     [Test]
@@ -509,23 +518,23 @@ public class SecretProviderHelperTests : BasicSetupHelper
         secretProvider.Secrets["key1"] = "secret1";
         secretProvider.Secrets["key2"] = "secret2";
 
-        var settings = new Dictionary<string, string>
+        var settings = new Dictionary<string, string?>
         {
             {"key1", "$key1"},
             {"key2", "$key2"}
         };
 
-        var cachedProvider = SecretProviderHelper.WrapWithCache("", secretProvider, SecretProviderHelper.CachingLevel.InMemory, null, "salt", null);
+        var cachedProvider = SecretProviderHelper.WrapWithCache("", secretProvider, SecretProviderHelper.CachingLevel.InMemory, persistedFolder, "salt", null);
         await cachedProvider.InitializeAsync(new System.Uri("mock://"), CancellationToken.None);
 
-        await SecretProviderHelper.ApplySecretProviderAsync([], [], settings, null, cachedProvider, CancellationToken.None);
+        await SecretProviderHelper.ApplySecretProviderAsync([], [], settings, persistedFolder, cachedProvider, CancellationToken.None);
 
-        secretProvider.Secrets = null;
+        secretProvider.Secrets = new();
 
         settings["key1"] = "$key1";
         settings["key2"] = "$key2";
 
-        await SecretProviderHelper.ApplySecretProviderAsync([], [], settings, null, cachedProvider, CancellationToken.None);
+        await SecretProviderHelper.ApplySecretProviderAsync([], [], settings, persistedFolder, cachedProvider, CancellationToken.None);
 
         Assert.AreEqual("secret1", settings["key1"]);
         Assert.AreEqual("secret2", settings["key2"]);
@@ -539,7 +548,7 @@ public class SecretProviderHelperTests : BasicSetupHelper
         secretProvider.Secrets["key1"] = "secret1";
         secretProvider.Secrets["key2"] = "secret2";
 
-        var settings = new Dictionary<string, string>
+        var settings = new Dictionary<string, string?>
         {
             {"key1", "$key1"},
             {"key2", "$key2"}
@@ -549,14 +558,14 @@ public class SecretProviderHelperTests : BasicSetupHelper
         var cachedProvider = SecretProviderHelper.WrapWithCache("", secretProvider, SecretProviderHelper.CachingLevel.Persistent, tempFolder, "salt", null);
         await cachedProvider.InitializeAsync(new System.Uri("mock://"), CancellationToken.None);
 
-        await SecretProviderHelper.ApplySecretProviderAsync([], [], settings, null, cachedProvider, CancellationToken.None);
+        await SecretProviderHelper.ApplySecretProviderAsync([], [], settings, persistedFolder, cachedProvider, CancellationToken.None);
 
-        secretProvider.Secrets = null;
+        secretProvider.Secrets = new();
 
         settings["key1"] = "$key1";
         settings["key2"] = "$key2";
 
-        await SecretProviderHelper.ApplySecretProviderAsync([], [], settings, null, cachedProvider, CancellationToken.None);
+        await SecretProviderHelper.ApplySecretProviderAsync([], [], settings, persistedFolder, cachedProvider, CancellationToken.None);
 
         Assert.AreEqual("secret1", settings["key1"]);
         Assert.AreEqual("secret2", settings["key2"]);
@@ -570,7 +579,7 @@ public class SecretProviderHelperTests : BasicSetupHelper
         secretProvider.Secrets["key1"] = "secret1";
         secretProvider.Secrets["key2"] = "secret2";
 
-        var settings = new Dictionary<string, string>
+        var settings = new Dictionary<string, string?>
         {
             {"key1", "$key1"},
             {"key2", "$key2"}
@@ -580,19 +589,19 @@ public class SecretProviderHelperTests : BasicSetupHelper
         var cachedProvider = SecretProviderHelper.WrapWithCache("", secretProvider, SecretProviderHelper.CachingLevel.Persistent, tempFolder, "salt", null);
         await cachedProvider.InitializeAsync(new System.Uri("mock://"), CancellationToken.None);
 
-        await SecretProviderHelper.ApplySecretProviderAsync([], [], settings, null, cachedProvider, CancellationToken.None);
+        await SecretProviderHelper.ApplySecretProviderAsync([], [], settings, persistedFolder, cachedProvider, CancellationToken.None);
 
         settings["key1"] = "$key1";
         settings["key2"] = "$key2";
 
         // Create a new instance of the provider that is unavailable
         cachedProvider = SecretProviderHelper.WrapWithCache("", secretProvider, SecretProviderHelper.CachingLevel.Persistent, tempFolder, "salt", null);
-        secretProvider.Secrets = null;
+        secretProvider.Secrets = new();
         secretProvider.ThrowOnInit = true;
 
         await cachedProvider.InitializeAsync(new System.Uri("mock://"), CancellationToken.None);
 
-        await SecretProviderHelper.ApplySecretProviderAsync([], [], settings, null, cachedProvider, CancellationToken.None);
+        await SecretProviderHelper.ApplySecretProviderAsync([], [], settings, persistedFolder, cachedProvider, CancellationToken.None);
 
         Assert.AreEqual("secret1", settings["key1"]);
         Assert.AreEqual("secret2", settings["key2"]);
@@ -616,7 +625,7 @@ public class SecretProviderHelperTests : BasicSetupHelper
         secretProvider.Secrets["key1"] = "secret1";
         secretProvider.Secrets["key2"] = "secret2";
 
-        var settings = new Dictionary<string, string>
+        var settings = new Dictionary<string, string?>
         {
             {"key1", "value1"},
             {"key2", "$key)3"},
@@ -632,7 +641,7 @@ public class SecretProviderHelperTests : BasicSetupHelper
 
         var logCapture = new LogCapture();
         using var _ = Log.StartScope(logCapture, LogMessageType.Warning);
-        await SecretProviderHelper.ApplySecretProviderAsync(argsSys, argsInternal, settings, null, secretProvider, CancellationToken.None);
+        await SecretProviderHelper.ApplySecretProviderAsync(argsSys, argsInternal, settings, persistedFolder, secretProvider, CancellationToken.None);
 
         Assert.AreEqual("value1", settings["key1"]);
         Assert.AreEqual(logCapture.Messages.Count, 1);
@@ -660,6 +669,87 @@ public class SecretProviderHelperTests : BasicSetupHelper
         Assert.AreEqual("mock", wrapped.Key);
         Assert.AreEqual(SecretProviderHelper.CachingLevel.InMemory, cachingLevel);
         Assert.AreEqual("%", pattern);
+    }
+
+    /// <summary>
+    /// The additional destinations of a job are inside one option, as JSON. A secret named
+    /// in the url or the options of a destination has to be replaced there as well, or the
+    /// name itself is sent to the backend as the credential.
+    /// </summary>
+    [Test]
+    [Category("SecretHelper")]
+    public async Task RemoteSyncConfigSecretsAreReplacedAsync()
+    {
+        var secretProvider = new MockedSecretProvider();
+        secretProvider.Secrets["key1"] = "secret 1&=";
+        secretProvider.Secrets["key2"] = "secret2";
+        secretProvider.Secrets["key3"] = "secret3";
+
+        var config = @"{""sync-on-warnings"": false, ""destinations"": [
+            {""url"": ""test://host/path?auth-password=$key1&other=123"", ""mode"": ""interval"", ""interval"": ""1h"",
+             ""dst-options"": [""--token=$key2"", ""plain=value"", ""partial=$key2x-y z"", ""flag""], ""Global-Options"": [""shared=$key3""]},
+            {""URL"": ""test://second/?auth-username=$key2""},
+            {""url"": ""test://third/?auth-username=user""}
+        ]}";
+
+        var resolved = await RemoteSyncConfig.ResolveSecretsAsync(config, secretProvider, SecretProviderHelper.DEFAULT_PATTERN, CancellationToken.None);
+        Assert.IsNotNull(resolved);
+
+        var parsed = RemoteSyncConfig.Parse(new Options(new Dictionary<string, string?> { ["remote-sync-json-config"] = resolved }), null, true);
+        Assert.IsNotNull(parsed);
+        Assert.IsFalse(parsed!.SyncOnWarnings);
+        Assert.AreEqual(3, parsed.Destinations.Count);
+
+        var first = parsed.Destinations[0];
+        var firstUrl = new Library.Utility.RelaxedUri(first.Target.Url);
+        Assert.AreEqual("secret 1&=", firstUrl.QueryParameters["auth-password"]);
+        Assert.AreEqual("123", firstUrl.QueryParameters["other"]);
+        Assert.AreEqual(RemoteSyncTriggerMode.Interval, first.Mode);
+        Assert.AreEqual("secret2", first.Target.Options["token"]);
+        Assert.AreEqual("value", first.Target.Options["plain"]);
+        Assert.AreEqual("$key2x-y z", first.Target.Options["partial"]);
+        Assert.IsNull(first.Target.Options["flag"]);
+        Assert.AreEqual("secret3", first.Target.Options["shared"]);
+
+        Assert.AreEqual("secret2", new Library.Utility.RelaxedUri(parsed.Destinations[1].Target.Url).QueryParameters["auth-username"]);
+        Assert.AreEqual("test://third/?auth-username=user", parsed.Destinations[2].Target.Url);
+    }
+
+    /// <summary>
+    /// The configuration can be the path of a file. The file is left alone; the option
+    /// gets the content with the secrets in place.
+    /// </summary>
+    [Test]
+    [Category("SecretHelper")]
+    public async Task RemoteSyncConfigSecretsAreReplacedFromFileAsync()
+    {
+        var secretProvider = new MockedSecretProvider();
+        secretProvider.Secrets["key1"] = "secret1";
+
+        var content = @"{""destinations"": [{""url"": ""test://host/?auth-password=${key1}""}]}";
+        var file = System.IO.Path.Combine(BASEFOLDER, "remote-sync-secrets.json");
+        System.IO.File.WriteAllText(file, content);
+
+        var resolved = await RemoteSyncConfig.ResolveSecretsAsync(file, secretProvider, "${}", CancellationToken.None);
+
+        Assert.IsNotNull(resolved);
+        StringAssert.Contains("auth-password=secret1", resolved!);
+        Assert.AreEqual(content, System.IO.File.ReadAllText(file));
+    }
+
+    /// <summary>
+    /// A configuration without secrets, or one that cannot be read, is not touched, so a
+    /// file path stays a file path and the problem is reported where it is parsed.
+    /// </summary>
+    [TestCase(@"{""destinations"": [{""url"": ""test://host/?auth-password=plain"", ""dst-options"": [""a=b""]}]}")]
+    [TestCase(@"{""destinations"": [{""url"": ""test://host/path""}]}")]
+    [TestCase(@"{""destinations"": ""none""}")]
+    [TestCase(@"{""destinations"": [")]
+    [TestCase("")]
+    [Category("SecretHelper")]
+    public async Task RemoteSyncConfigWithoutSecretsIsNotChangedAsync(string config)
+    {
+        Assert.IsNull(await RemoteSyncConfig.ResolveSecretsAsync(config, new MockedSecretProvider(), SecretProviderHelper.DEFAULT_PATTERN, CancellationToken.None));
     }
 
 }

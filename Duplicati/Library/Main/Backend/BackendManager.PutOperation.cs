@@ -322,7 +322,7 @@ partial class BackendManager
             try
             {
                 Context.ProgressHandler.BeginTransfer(BackendActionType.Put, size, RemoteFilename);
-                if (LastModifiedUtc.HasValue && backend is IModificationTimeEnabledBackend timeBackend)
+                if (LastModifiedUtc.HasValue && await backend.GetCapabilityAsync<IModificationTimeEnabledBackend>(cancelToken).ConfigureAwait(false) is { } timeBackend)
                 {
                     var dataStream = SourceStream ?? System.IO.File.OpenRead(LocalFilename);
                     using (SourceStream != null ? null : dataStream)
@@ -332,7 +332,7 @@ partial class BackendManager
                         await timeBackend.PutAsync(effectiveName, pgs, LastModifiedUtc.Value, cancelToken).ConfigureAwait(false);
                     }
                 }
-                else if (backend is IStreamingBackend streamingBackend && streamingBackend.SupportsStreaming && !Context.Options.DisableStreamingTransfers)
+                else if (await backend.GetCapabilityAsync<IStreamingBackend>(cancelToken).ConfigureAwait(false) is { } streamingBackend && streamingBackend.SupportsStreaming && !Context.Options.DisableStreamingTransfers)
                 {
                     var dataStream = SourceStream ?? System.IO.File.OpenRead(LocalFilename);
                     using (SourceStream != null ? null : dataStream)
@@ -390,7 +390,10 @@ partial class BackendManager
                 // The backend is bound to the file's folder (for non-folder backends) or
                 // the root (for folder-enabled backends using a flat verify), so the
                 // listing returns names comparable to the effective remote name.
-                var f = await backend.ListAsync(cancelToken).FirstOrDefaultAsync(n => n.Name.Equals(effectiveName, StringComparison.OrdinalIgnoreCase)).ConfigureAwait(false);
+                // A backend that can look up a single file does so instead of listing the folder.
+                var f = (await backend.GetCapabilityAsync<IFileInfoEnabledBackend>(cancelToken).ConfigureAwait(false)) is { } fileInfoBackend
+                    ? await fileInfoBackend.GetFileInfoAsync(effectiveName, cancelToken).ConfigureAwait(false)
+                    : await backend.ListAsync(cancelToken).FirstOrDefaultAsync(n => n.Name.Equals(effectiveName, StringComparison.OrdinalIgnoreCase)).ConfigureAwait(false);
                 if (f == null)
                     throw new Exception(string.Format($"List verify failed, file was not found after upload: {RemoteFilename}"));
                 else if (f.Size != size && f.Size >= 0)

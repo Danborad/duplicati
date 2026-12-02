@@ -77,6 +77,8 @@ namespace Duplicati.Library.Utility.Strings
         public static string DescriptionListTimeoutShort { get { return LC.L(@"List operation timeout"); } }
         public static string DescriptionReadWriteTimeoutLong { get { return LC.L(@"The timeout in seconds for read and write operations. If no activity is detected in this interval, a timeout error is raised"); } }
         public static string DescriptionReadWriteTimeoutShort { get { return LC.L(@"Read/write operation timeout"); } }
+        public static string DescriptionUploadCompletionTimeoutLong { get { return LC.L(@"The timeout for an upload to complete after all data has been read from the source. In this phase the remaining data is being sent and the destination is storing it, and no activity can be observed. If the upload has not completed in this interval, a timeout error is raised. Set to 0 to wait without a limit"); } }
+        public static string DescriptionUploadCompletionTimeoutShort { get { return LC.L(@"Upload completion timeout"); } }
     }
     internal static class PointInTimeOptionsHelper
     {
@@ -93,7 +95,7 @@ namespace Duplicati.Library.Utility.Strings
         public static string DescriptionAcceptHashLong { get { return LC.L(@"If your server certificate is reported as invalid (e.g. with self-signed certificates), you can supply the certificate hash (SHA1) to approve it anyway. The hash value must be entered in hex format without spaces or colons. You can enter multiple hashes separated by commas."); } }
         public static string DescriptionAcceptHashShort { get { return LC.L(@"Optionally accept a known SSL certificate"); } }
         public static string DescriptionUseSSLLong { get { return LC.L(@"Use this option to communicate using Secure Socket Layer (SSL) over http (https)."); } }
-        public static string DescriptionUseSSLShort { get { return LC.L(@"Instruct Duplicati to use an SSL (https) connection"); } }
+        public static string DescriptionUseSSLShort { get { return LC.L(@"Instruct {AppName} to use an SSL (https) connection"); } }
         public static string DescriptionIgnoreRevocationFailureLong { get { return LC.L(@"Use this option to ignore certificate revocation check failures, such as when the revocation server is offline or the revocation status is unknown."); } }
         public static string DescriptionIgnoreRevocationFailureShort { get { return LC.L(@"Ignore certificate revocation check failures"); } }
     }
@@ -112,7 +114,7 @@ namespace Duplicati.Library.Utility.Strings
         public static string AuthidLong(string url) { return LC.L(@"The authorization token retrieved from {0}", url); }
         public static string AuthidShort { get { return LC.L(@"The authorization code"); } }
         public static string MissingAuthID(string url) { return LC.L(@"You need an AuthID to use this destination. You can get it from: {0}", url); }
-        public static string OauthurlLong { get { return LC.L(@"Duplicati uses an external server to support the OAuth authentication flow. If you have set up your own Duplicati OAuth server, you can supply the refresh URL."); } }
+        public static string OauthurlLong { get { return LC.L(@"{AppName} uses an external server to support the OAuth authentication flow. If you have set up your own Duplicati OAuth server, you can supply the refresh URL."); } }
         public static string OauthurlShort { get { return LC.L(@"Alternate OAuth URL"); } }
 
     }
@@ -120,6 +122,7 @@ namespace Duplicati.Library.Utility.Strings
     internal static class CommandLineArgumentValidator
     {
         public static string UnsupportedBooleanValue(string optionname, string value) { return LC.L(@"The value ""{1}"" supplied to --{0} does not parse into a valid boolean. This will be treated as if it was set to ""true""", optionname, value); }
+        public static string UnsupportedDecimalValue(string optionname, string value) { return LC.L(@"The value ""{1}"" supplied to --{0} does not represent a valid decimal number", optionname, value); }
         public static string UnsupportedEnumerationValue(string optionname, string value, string[] values) { return LC.L(@"The option --{0} does not support the value ""{1}"". Supported values are: {2}", optionname, value, string.Join(", ", values)); }
         public static string UnsupportedFlagsValue(string optionname, string value, string[] values) { return LC.L(@"The option --{0} does not support the value ""{1}"". Supported flag values are: {2}", optionname, value, string.Join(", ", values)); }
         public static string UnsupportedIntegerValue(string optionname, string value) { return LC.L(@"The value ""{1}"" supplied to --{0} does not represent a valid integer", optionname, value); }

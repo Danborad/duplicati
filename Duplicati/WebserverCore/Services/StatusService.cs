@@ -34,7 +34,8 @@ public class StatusService(
     ISettingsService settingsService,
     ISchedulerService scheduler,
     EventPollNotify eventPollNotify,
-    INotificationUpdateService notificationUpdateService)
+    INotificationUpdateService notificationUpdateService,
+    IQueueCompletionActionService queueCompletionActionService)
     : IStatusService
 {
     public ServerStatusDto GetStatus()
@@ -45,6 +46,8 @@ public class StatusService(
         {
             UpdatedVersion = GetUpdatedVersion(),
             UpdaterState = updatePollThread.ThreadState,
+            UpdateCheckError = updatePollThread.LastCheckError,
+            UpdateCheckFinished = updatePollThread.LastCheckFinished,
             UpdateDownloadProgress = updatePollThread.DownloadProgess,
             ActiveTask = task == null ? null : new Tuple<long, string?>(task.TaskID, task.BackupID),
             SchedulerQueueIds = queueRunnerService.GetQueueWithIds(),
@@ -57,7 +60,8 @@ public class StatusService(
             HasError = settingsService.GetSettings().UnackedError,
             EstimatedPauseEnd = liveControls.EstimatedPauseEnd.ToUniversalTime(),
             SuggestedStatusIcon = MapStateToIcon(),
-            UpdateDownloadLink = settingsService.GetSettings().NewVersionUpdateUrl
+            UpdateDownloadLink = settingsService.GetSettings().NewVersionUpdateUrl,
+            QueueCompletionAction = queueCompletionActionService.PendingAction
         };
         PullSettings(status);
         PullLiveControls(status);

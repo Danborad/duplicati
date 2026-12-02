@@ -41,8 +41,8 @@ public class BackupGet : IEndpointV1
             => ExecuteGet(connection, GetBackup(connection, id)))
             .RequireAuthorization();
 
-        group.MapGet("/backup/{id}/files", ([FromServices] Connection connection, [FromServices] IQueueRunnerService queueRunnerService, [FromRoute] string id, [FromQuery] string? filter, [FromQuery] string? time, [FromQuery(Name = "all-versions")] bool? allVersions, [FromQuery(Name = "prefix-only")] bool? prefixOnly, [FromQuery(Name = "folder-contents")] bool? folderContents)
-            => ExecuteGetFilesAsync(queueRunnerService, GetBackup(connection, id), filter, time, allVersions ?? false, prefixOnly ?? false, folderContents ?? false, new Dictionary<string, string>()))
+        group.MapGet("/backup/{id}/files", ([FromServices] Connection connection, [FromServices] IQueueRunnerService queueRunnerService, [FromRoute] string id, [FromQuery] string? filter, [FromQuery] string? time, [FromQuery(Name = "all-versions")] bool? allVersions, [FromQuery(Name = "prefix-only")] bool? prefixOnly, [FromQuery(Name = "folder-contents")] bool? folderContents, [FromQuery(Name = "missing-only")] bool? missingOnly)
+            => ExecuteGetFilesAsync(queueRunnerService, GetBackup(connection, id), filter, time, allVersions ?? false, prefixOnly ?? false, folderContents ?? false, missingOnly ?? false, new Dictionary<string, string>()))
             .RequireAuthorization();
 
         group.MapGet("/backup/{id}/log", ([FromServices] Connection connection, [FromServices] IDatabaseLockTracker databaseLockTracker, [FromRoute] string id, [FromQuery] long? offset, [FromQuery] long? pagesize)
@@ -137,6 +137,8 @@ public class BackupGet : IEndpointV1
                 ConnectionStringID = bk.ConnectionStringID,
                 OperationType = bk.OperationType,
                 Enabled = bk.Enabled,
+                RunAfterBackupID = bk.RunAfterBackupID,
+                RunAfterCondition = bk.RunAfterCondition,
                 DBPath = bk.DBPath,
                 DBPathExists = File.Exists(bk.DBPath),
                 IsTemporary = bk.IsTemporary,
@@ -155,7 +157,7 @@ public class BackupGet : IEndpointV1
         );
     }
 
-    private static async Task<Dictionary<string, object>> SearchFilesAsync(IQueueRunnerService queueRunnerService, IBackup backup, string? filter, string? timestring, bool allVersions, bool prefixOnly, bool folderContents, Dictionary<string, string> extraValues)
+    private static async Task<Dictionary<string, object>> SearchFilesAsync(IQueueRunnerService queueRunnerService, IBackup backup, string? filter, string? timestring, bool allVersions, bool prefixOnly, bool folderContents, bool missingOnly, Dictionary<string, string> extraValues)
     {
         if (string.IsNullOrWhiteSpace(timestring) && !allVersions)
             throw new BadRequestException("Invalid or missing time");
@@ -164,7 +166,7 @@ public class BackupGet : IEndpointV1
         if (!allVersions)
             time = Library.Utility.Timeparser.ParseTimeInterval(timestring, DateTime.Now);
 
-        var r = await queueRunnerService.RunImmediatelyAsync(Runner.CreateListTask(backup, filter == null ? null : [filter], prefixOnly, allVersions, folderContents, time)).ConfigureAwait(false) as IListResults;
+        var r = await queueRunnerService.RunImmediatelyAsync(Runner.CreateListTask(backup, filter == null ? null : [filter], prefixOnly, allVersions, folderContents, time, missingOnly)).ConfigureAwait(false) as IListResults;
         if (r == null)
             throw new ServerErrorException("No result from list operation");
 
@@ -183,8 +185,8 @@ public class BackupGet : IEndpointV1
         return result;
     }
 
-    private static async Task<Dictionary<string, object>> ExecuteGetFilesAsync(IQueueRunnerService queueRunnerService, IBackup bk, string? filter, string? timestring, bool allVersions, bool prefixOnly, bool folderContents, Dictionary<string, string> extraValues)
-        => await SearchFilesAsync(queueRunnerService, bk, filter, timestring, allVersions, prefixOnly, folderContents, extraValues).ConfigureAwait(false);
+    private static async Task<Dictionary<string, object>> ExecuteGetFilesAsync(IQueueRunnerService queueRunnerService, IBackup bk, string? filter, string? timestring, bool allVersions, bool prefixOnly, bool folderContents, bool missingOnly, Dictionary<string, string> extraValues)
+        => await SearchFilesAsync(queueRunnerService, bk, filter, timestring, allVersions, prefixOnly, folderContents, missingOnly, extraValues).ConfigureAwait(false);
 
     private static async Task<List<Dictionary<string, object>>> ExecuteGetLog(Connection connection, IDatabaseLockTracker databaseLockTracker, IBackup bk, long? offset, long pagesize)
     {
@@ -308,12 +310,26 @@ public class BackupGet : IEndpointV1
         );
     }
 
+    /// <summary>
+    /// Gets the global advanced options of the server for an exported file. They are exported apart
+    /// from the backup's own settings, so the import can decide what to do with them.
+    /// </summary>
+    /// <param name="connection">The database connection holding the global options</param>
+    /// <param name="exportPasswords">Whether options that hold a password are exported</param>
+    /// <returns>The global advanced options</returns>
+    private static Setting[] GetGlobalSettingsForExport(Connection connection, bool exportPasswords)
+        => connection.Settings
+            .Where(x => !string.IsNullOrWhiteSpace(x.Name) && x.Name.StartsWith("--", StringComparison.Ordinal))
+            .Where(x => exportPasswords || !Connection.PasswordFieldNames.Contains(x.Name))
+            .Select(x => new Setting { Name = x.Name, Value = x.Value, Filter = x.Filter })
+            .ToArray();
+
     private static (byte[] Data, string Filename) ExecuteGetExport(Connection connection, IBackup backup, bool exportPasswords, string? passphrase)
     {
         if (!exportPasswords)
             RemovePasswords(backup);
 
-        byte[] data = EncodeDataForExport(connection, backup, passphrase);
+        byte[] data = EncodeDataForExport(connection, backup, passphrase, GetGlobalSettingsForExport(connection, exportPasswords));
 
         string filename = Uri.EscapeDataString(backup.Name + "-duplicati-config.json");
         if (!string.IsNullOrWhiteSpace(passphrase))
@@ -322,9 +338,10 @@ public class BackupGet : IEndpointV1
         return (data, filename);
     }
 
-    private static byte[] EncodeDataForExport(Connection connection, IBackup bk, string? passphrase)
+    private static byte[] EncodeDataForExport(Connection connection, IBackup bk, string? passphrase, Setting[] globalSettings)
     {
         var ipx = connection.PrepareBackupForExport(bk);
+        ipx.GlobalSettings = globalSettings;
 
         using var ms = new MemoryStream();
         JsonSerializer.Serialize(ms, ipx, new JsonSerializerOptions()

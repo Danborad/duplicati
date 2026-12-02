@@ -1,4 +1,6 @@
 #!/bin/bash
+# Duplicati sets the DUPLICATI__ variables in the environment
+# shellcheck disable=SC2154
 
 ###############################################################################
 # How to run scripts before or after backups
@@ -135,6 +137,13 @@
 # contain : to separate multiple folders. This value can be changed by echoing
 # --localpath = "new value".
 
+# DUPLICATI__BACKUP_SOURCES
+# This is the list of source folders of the backup job, also when the
+# operation is not a backup. In a restore, DUPLICATI__LOCALPATH holds the
+# paths being restored, while this holds the sources of the job. It is set
+# for every operation started by the server, and for a backup started from
+# the commandline. The paths are separated with : as in DUPLICATI__LOCALPATH.
+
 # DUPLICATI__PARSED_RESULT
 # This is a value indicating how well the operation was performed.
 # It can take the values: Unknown, Success, Warning, Error, Fatal.
@@ -148,7 +157,10 @@
 # We read a few variables first.
 EVENTNAME=$DUPLICATI__EVENTNAME
 OPERATIONNAME=$DUPLICATI__OPERATIONNAME
+# The example does not use these two, they show what else is available
+# shellcheck disable=SC2034
 REMOTEURL=$DUPLICATI__REMOTEURL
+# shellcheck disable=SC2034
 LOCALPATH=$DUPLICATI__LOCALPATH
 
 # Basic setup, we use the same file for both before and after,
@@ -162,7 +174,7 @@ then
 	
 	if [ "$OPERATIONNAME" == "Backup" ]
 	then
-		if [ "$DUPLICATI__dblock_size" == "" ] || ["$DUPLICATI__dblock_size" == "50mb"]
+		if [ "$DUPLICATI__dblock_size" == "" ] || [ "$DUPLICATI__dblock_size" == "50mb" ]
 		then
 			# Write the option to stdout to change it
 			echo "--dblock-size=25mb"

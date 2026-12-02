@@ -44,7 +44,7 @@ Error message: {0}", message); }
         public static string LoglevelCommandDescription { get { return LC.L(@"Determine the amount of information written in the log file"); } }
         public static string LogConsoleDescription { get { return LC.L(@"Output log information to the console"); } }
         public static string PortablemodeCommandDescription { get { return LC.L(@"Activate portable mode where the database is placed below the program executable"); } }
-        public static string SeriousError(string message) { return LC.L(@"A serious error occurred in Duplicati: {0}", message); }
+        public static string SeriousError(string message) { return LC.L(@"A serious error occurred in {AppName}: {0}", message); }
         public static string TearDownError(string message) { return LC.L(@"An error occurred on server tear down: {0}", message); }
         public static string StartupFailure(System.Exception error) { return LC.L(@"Unable to start up. Perhaps another process is already running?
 Error message: {0}", error); }
@@ -66,7 +66,7 @@ Error message: {0}", error); }
         public static string DisableupdatecheckLong { get { return LC.L(@"Use this option to disable the automatic update check. Manual update checks can still be performed."); } }
         public static string LogretentionLong { get { return LC.L(@"Set the time after which log data will be purged from the database."); } }
         public static string LogretentionShort { get { return LC.L(@"Clean up old log data"); } }
-        public static string ServerdatafolderLong(string envname) { return LC.L(@"Duplicati needs to store a small database with all settings. Use this option to choose where the settings are stored. This option can also be set with the environment variable {0}.", envname); }
+        public static string ServerdatafolderLong(string envname) { return LC.L(@"{AppName} needs to store a small database with all settings. Use this option to choose where the settings are stored. This option can also be set with the environment variable {0}.", envname); }
         public static string ServerdatafolderShort { get { return LC.L(@"Set the folder where settings are stored"); } }
         public static string AllowInsecureDatafolderLong { get { return LC.L(@"Allow the data folder to be placed in a shared location without restricting the permissions to SYSTEM and Administrators. This bypasses the security check that prevents using a world-readable folder for the database and configuration. Only use this option if you understand the risks and have restricted the permissions manually."); } }
         public static string AllowInsecureDatafolderShort { get { return LC.L(@"Allow the data folder to be in a shared location without restricted permissions"); } }
@@ -94,6 +94,8 @@ Error message: {0}", error); }
         public static string WebserverApiOnlyDescription { get { return LC.L(@"Disable the web interface and only allow API access"); } }
         public static string WebserverDontAutocreateDatabaseDescription { get { return LC.L(@"Do not automatically create the server database if it does not exist. If the database is missing, the server will not start."); } }
         public static string WebserverDisableSigninTokensDescription { get { return LC.L(@"Disable the use of signin tokens"); } }
+        public static string WebserverDisableRestoreDownloadShort { get { return LC.L(@"Disable restore to the browser"); } }
+        public static string WebserverDisableRestoreDownloadLong { get { return LC.L(@"Disable restoring files as a download in the browser. Such a restore writes the files to a temporary folder on the server, packs them, and keeps the file for a day. The setting is stored, so set it to false to allow it again."); } }
         public static string ReducedReportingShort { get { return LC.L(@"Switch reduced reporting on or off"); } }
         public static string ReducedReportingLong { get { return LC.L(@"Stores the operator's reduced reporting setting for this machine. When active, every report leaving the machine carries log message ids only. A value enforced by the console cannot be switched off with this option."); } }
         public static string WebserverSpaPathsDescription { get { return LC.L(@"The relative paths that should be served as single page applications, separated with semicolons."); } }
@@ -103,6 +105,7 @@ Error message: {0}", error); }
         public static string WebserverDisableApiExtensionsDescription { get { return LC.L(@"Disable the API extensions reported by the server. This will not disable the functionality, but will not report the extensions in the API responses. Use this option to degrade the server to a more basic API."); } }
         public static string WebserverTokenDurationDescription { get { return LC.L(@"The duration of the refresh tokens issued by the server. This value indicates how much time can pass without activity before the user is asked to log in again. The value must be greater than zero and is capped at 30 days."); } }
         public static string WebserverEnableFolderStatusServiceDescription { get { return LC.L(@"Enable the folder status service for showing overlay icons in the file explorer. When enabled, the folder status endpoints can be queried without logging in from the local machine, exposing the source folder paths and backup status to local processes"); } }
+        public static string WebserverEnableMcpServerDescription { get { return LC.L(@"Enable the Model Context Protocol (MCP) endpoint at /mcp, which lets an AI agent with a valid access token list backups, run backups, follow tasks and restore files. Turning the endpoint off deletes the access tokens that have been issued"); } }
         public static string DisabledbencryptionLong { get { return LC.L(@"Use this option to disable database encryption of sensitive fields"); } }
         public static string DisabledbencryptionShort { get { return LC.L(@"Disable database encryption"); } }
         public static string DisabledefaultsecretproviderLong { get { return LC.L(@"Use this option to disable the default secret provider"); } }
@@ -154,6 +157,16 @@ Error message: {0}", error); }
         public static string SuppressWelcomePageLong { get { return LC.L(@"Suppress the welcome page that is shown when first using the web interface"); } }
         public static string StoretaskconfigShort { get { return LC.L(@"Store task configuration with backup"); } }
         public static string StoretaskconfigLong { get { return LC.L(@$"Controls whether the backup configuration is stored as a control file in the backup. When encryption is enabled, {StoreTaskConfigMode.Auto} is equivalent to {StoreTaskConfigMode.Self} and {StoreTaskConfigMode.None} otherwise. The mode {StoreTaskConfigMode.Self} and {StoreTaskConfigMode.All} store the configuration without secrets (for the current job or all jobs, respectively). The options {StoreTaskConfigMode.SelfWithSecrets} and {StoreTaskConfigMode.AllWithSecrets} include all secrets in the configuration, which makes it easier to recreate, but is less secure. Note that configuration is only uploaded if the backup has changed, and a configuration change alone will not be treated as a new backup version."); } }
+        public static string DisableOnBatteryLong { get { return LC.L("Use this option to disable a scheduled backup if the system is detected to be running on battery power (manual or command line backups will still be run). If the detected power source is mains (e.g., AC) or unknown, then scheduled backups will proceed as normal."); } }
+        public static string DisableOnBatteryShort { get { return LC.L("Disable the backup when on battery power"); } }
+        public static string MinTimeBetweenScheduledRunsLong { get { return LC.L("Use this option to skip a scheduled run if the last completed run of the backup finished less than this amount of time ago. The skipped run is not queued later, and the backup runs at the next scheduled time that is far enough from the last completed run. Manual or command line backups are not affected."); } }
+        public static string MinTimeBetweenScheduledRunsShort { get { return LC.L("Minimum time between scheduled runs"); } }
+        public static string RunSkippedOnAcPowerLong { get { return LC.L("Use this option together with --disable-on-battery to run a scheduled backup that was skipped on battery power as soon as the system is no longer detected to be running on battery power. The skipped backup runs once, with its settings at that time, and only if it is still scheduled and enabled. Without this option, a skipped backup waits for its next scheduled run."); } }
+        public static string RunSkippedOnAcPowerShort { get { return LC.L("Run skipped backups when on AC power"); } }
+        public static string RunWhenDestinationConnectedLong { get { return LC.L("Use this option to run the backup when the local folder it writes to becomes available, such as when the drive that holds it is connected. The folder is checked every 30 seconds, and the backup runs once each time the folder goes from not available to available; a folder that is available when the server starts does not start a backup. The folder is found as the backup finds it, so --alternate-target-paths and --alternate-destination-marker can tell the right drive apart when its drive letter changes. This only applies to a destination that is a local folder, and the backup must not be disconnected while it runs."); } }
+        public static string RunWhenDestinationConnectedShort { get { return LC.L("Run when the destination is connected"); } }
+        public static string SkipMissedScheduledBackupsLong { get { return LC.L("By default, a scheduled backup whose start time passed while {AppName} was not running, or while the machine was off or asleep, is started as soon as Duplicati notices it. Use this option to skip such a missed run and wait for the next scheduled time instead. A run counts as missed when its scheduled time is more than 10 minutes in the past. Manual and command line backups are not affected."); } }
+        public static string SkipMissedScheduledBackupsShort { get { return LC.L("Skip missed scheduled backups"); } }
     }
     internal static class Scheduler
     {

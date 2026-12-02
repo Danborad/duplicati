@@ -63,11 +63,13 @@ namespace Duplicati.Library.Main.Operation.Backup
                 // Zero and max both indicate no size limit
                 if (SKIPFILESLARGERTHAN == long.MaxValue)
                     SKIPFILESLARGERTHAN = 0;
+                var SKIPFILESSMALLERTHAN = options.SkipFilesSmallerThan;
 
                 var SKIPFILESMODIFIEDBEFORE = options.SkipFilesModifiedBefore;
                 var SKIPFILESMODIFIEDAFTER = options.SkipFilesModifiedAfter;
 
                 var DISABLEFILETIMECHECK = options.DisableFiletimeCheck;
+                var DISABLEFILETIMECHECKFOR = options.DisableFiletimeCheckFor;
                 var CHECKFILETIMEONLY = options.CheckFiletimeOnly;
                 var SKIPMETADATA = options.SkipMetadata;
 
@@ -92,10 +94,16 @@ namespace Duplicati.Library.Main.Operation.Backup
                         LogExceptionHelper.LogCommonWarning(ex, FILELOGTAG, "FailedToReadSize", e.Entry.Path, "Failed to read size on \"{0}\"");
                     }
 
-                    await stats.AddExaminedFileAsync(filestatsize);
+                    // A size that is not known counts as nothing
+                    await stats.AddExaminedFileAsync(Math.Max(0, filestatsize));
+
+                    // The entries of a sequential source are parts of one stream, such as a database
+                    // dump, that only make sense together. Their sizes and times describe the stream and
+                    // not the content, so only the path filters leave such an entry out.
+                    var isSequentialEntry = e.Entry is ISequentialSourceProviderEntry;
 
                     // Stop now if the file is too large
-                    var tooLargeFile = SKIPFILESLARGERTHAN != 0 && filestatsize >= 0 && filestatsize > SKIPFILESLARGERTHAN;
+                    var tooLargeFile = !isSequentialEntry && SKIPFILESLARGERTHAN != 0 && filestatsize >= 0 && filestatsize > SKIPFILESLARGERTHAN;
                     if (tooLargeFile)
                     {
                         Logging.Log.WriteVerboseMessage(FILELOGTAG, "SkipCheckTooLarge", "Skipped checking file, because the size exceeds limit {0}", e.Entry.Path);
@@ -103,8 +111,17 @@ namespace Duplicati.Library.Main.Operation.Backup
                         continue;
                     }
 
+                    // A file whose size cannot be read is kept
+                    var tooSmallFile = !isSequentialEntry && SKIPFILESSMALLERTHAN > 0 && filestatsize >= 0 && filestatsize < SKIPFILESSMALLERTHAN;
+                    if (tooSmallFile)
+                    {
+                        Logging.Log.WriteVerboseMessage(FILELOGTAG, "SkipCheckTooSmall", "Skipped checking file, because the size is below limit {0}", e.Entry.Path);
+                        await self.ProgressChannel.WriteAsync(new ProgressEvent() { Filepath = e.Entry.Path, Length = filestatsize, Type = EventType.FileSkipped });
+                        continue;
+                    }
+
                     // A file without a modification time is kept, as it cannot be told apart
-                    var skippedByTime = e.LastWrite.Ticks != 0
+                    var skippedByTime = !isSequentialEntry && e.LastWrite.Ticks != 0
                         && ((SKIPFILESMODIFIEDBEFORE.HasValue && e.LastWrite < SKIPFILESMODIFIEDBEFORE.Value)
                             || (SKIPFILESMODIFIEDAFTER.HasValue && e.LastWrite > SKIPFILESMODIFIEDAFTER.Value));
                     if (skippedByTime)
@@ -117,9 +134,9 @@ namespace Duplicati.Library.Main.Operation.Backup
                     // Invalid ID indicates a new file
                     var isNewFile = e.OldId < 0;
 
-                    // If we disable the filetime check, we always assume that the file has changed
+                    // If we disable the filetime check, for all files or for this one, we always assume that the file has changed
                     // Otherwise we check that the timestamps are different or if any of them are empty
-                    e.TimestampChanged = DISABLEFILETIMECHECK || e.LastWrite != e.OldModified || e.LastWrite.Ticks == 0 || e.OldModified.Ticks == 0;
+                    e.TimestampChanged = DISABLEFILETIMECHECK || DISABLEFILETIMECHECKFOR.Matches(e.Entry.Path, out _, out _) || e.LastWrite != e.OldModified || e.LastWrite.Ticks == 0 || e.OldModified.Ticks == 0;
 
                     // Avoid generating a new metadata blob if timestamp has not changed
                     // and we only check for timestamp changes

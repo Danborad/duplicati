@@ -61,7 +61,35 @@ namespace Duplicati.Library.Encryption
         /// The commandline option that changes the default encryption command (--gpg-decryption-command)
         /// </summary>
         private const string COMMANDLINE_OPTIONS_DECRYPTION_COMMAND = "gpg-decryption-command";
+        /// <summary>
+        /// The commandline option that selects the cipher used for encryption (--gpg-encryption-cipher-algo)
+        /// </summary>
+        private const string COMMANDLINE_OPTIONS_CIPHER_ALGO = "gpg-encryption-cipher-algo";
+        /// <summary>
+        /// The commandline option that encrypts to a public key instead of the passphrase (--gpg-encryption-recipient)
+        /// </summary>
+        private const string COMMANDLINE_OPTIONS_RECIPIENT = "gpg-encryption-recipient";
         #endregion
+
+        /// <summary>
+        /// The ciphers GnuPG supports for symmetric encryption, as named by --cipher-algo
+        /// </summary>
+        private static readonly string[] GPG_CIPHER_ALGORITHMS = ["AES256", "AES192", "AES", "TWOFISH", "CAMELLIA256", "CAMELLIA192", "CAMELLIA128", "BLOWFISH", "CAST5", "3DES", "IDEA"];
+
+        /// <summary>
+        /// The commandline option that selects the cipher (--cipher-algo)
+        /// </summary>
+        private const string GPG_CIPHER_ALGO_OPTION = "--cipher-algo";
+
+        /// <summary>
+        /// The commandline option that names the key to encrypt to (--recipient)
+        /// </summary>
+        private const string GPG_RECIPIENT_OPTION = "--recipient";
+
+        /// <summary>
+        /// The command used to signal encryption to a public key (--encrypt)
+        /// </summary>
+        private const string GPG_ASYMMETRIC_ENCRYPTION_COMMAND = "--encrypt";
 
         /// <summary>
         /// Always present commandline options (--passphrase-fd 0)
@@ -140,8 +168,18 @@ namespace Duplicati.Library.Encryption
             }
 
             var encryptOptions = options.ContainsKey(COMMANDLINE_OPTIONS_ENCRYPTION_OPTIONS) ? options[COMMANDLINE_OPTIONS_ENCRYPTION_OPTIONS] : GPG_ENCRYPTION_DEFAULT_OPTIONS;
-            var encryptCmd = options.ContainsKey(COMMANDLINE_OPTIONS_ENCRYPTION_COMMAND) ? options[COMMANDLINE_OPTIONS_ENCRYPTION_COMMAND] : GPG_ENCRYPTION_COMMAND;
-            m_encryption_args += " " + GPG_COMMANDLINE_STANDARD_OPTIONS + " " + encryptOptions + " " + encryptCmd;
+            // Only encryption needs the cipher, gpg reads it from the file when decrypting.
+            // It goes before the switches, so a --cipher-algo given there still wins.
+            var cipherAlgo = options.TryGetValue(COMMANDLINE_OPTIONS_CIPHER_ALGO, out var cipher) ? cipher?.Trim() : null;
+            var cipherOption = string.IsNullOrEmpty(cipherAlgo) ? "" : GPG_CIPHER_ALGO_OPTION + " " + cipherAlgo + " ";
+            // A recipient encrypts to that public key, unless the command is given explicitly.
+            // It goes before the switches, so recipients given there are added to it.
+            var recipient = options.TryGetValue(COMMANDLINE_OPTIONS_RECIPIENT, out var r) ? r?.Trim() : null;
+            var recipientOption = string.IsNullOrEmpty(recipient) ? "" : GPG_RECIPIENT_OPTION + " \"" + recipient.Replace("\"", "\\\"") + "\" ";
+            var encryptCmd = options.ContainsKey(COMMANDLINE_OPTIONS_ENCRYPTION_COMMAND)
+                ? options[COMMANDLINE_OPTIONS_ENCRYPTION_COMMAND]
+                : string.IsNullOrEmpty(recipient) ? GPG_ENCRYPTION_COMMAND : GPG_ASYMMETRIC_ENCRYPTION_COMMAND;
+            m_encryption_args += " " + GPG_COMMANDLINE_STANDARD_OPTIONS + " " + recipientOption + cipherOption + encryptOptions + " " + encryptCmd;
 
             var decryptOptions = options.ContainsKey(COMMANDLINE_OPTIONS_DECRYPTION_OPTIONS) ? options[COMMANDLINE_OPTIONS_DECRYPTION_OPTIONS] : GPG_DECRYPTION_DEFAULT_OPTIONS;
             var decryptCmd = options.ContainsKey(COMMANDLINE_OPTIONS_DECRYPTION_COMMAND) ? options[COMMANDLINE_OPTIONS_DECRYPTION_COMMAND] : GPG_DECRYPTION_COMMAND;
@@ -163,12 +201,87 @@ namespace Duplicati.Library.Encryption
 
         public override Stream Encrypt(Stream input)
         {
-            return this.Execute(m_encryption_args, input, true);
+            return this.Execute(m_encryption_args, input, true, PassphraseLine);
         }
+
+        /// <summary>
+        /// The passphrase as GPG reads it with --passphrase-fd: up to the end of the line, and a line ends with LF only.
+        /// </summary>
+        private string PassphraseLine => m_key + "\n";
+
+        /// <summary>
+        /// The passphrase as earlier versions gave it to GPG on Windows, where a line ended with CRLF, so GPG took the
+        /// CR as part of the passphrase. A volume made that way only decrypts with it.
+        /// </summary>
+        private string EarlierWindowsPassphraseLine => m_key + "\r\n";
 
         public override Stream Decrypt(Stream input)
         {
-            return this.Execute(m_decryption_args, input, false);
+            // A stream that cannot be read again cannot be decrypted a second time
+            if (!input.CanSeek)
+                return this.Execute(m_decryption_args, input, false, PassphraseLine);
+
+            // A temporary file as the others: only the current user can read it, and it is deleted
+            // when the caller disposes the stream
+            var output = Utility.TempFileStream.Create();
+            try
+            {
+                Decrypt(input, output);
+                output.Position = 0;
+                return output;
+            }
+            catch
+            {
+                output.Dispose();
+                throw;
+            }
+        }
+
+        /// <summary>
+        /// Decrypts with the passphrase, and when GPG fails, once more with the passphrase as earlier versions gave it
+        /// on Windows, so the volumes made that way are still read, also on another system
+        /// </summary>
+        /// <param name="input">The encrypted data</param>
+        /// <param name="output">Where the decrypted data goes</param>
+        public override void Decrypt(Stream input, Stream output)
+        {
+            var inputStart = input.CanSeek ? input.Position : -1;
+            var outputStart = output.CanSeek ? output.Position : -1;
+            try
+            {
+                DecryptOnce(input, output, PassphraseLine);
+            }
+            catch (System.Security.Cryptography.CryptographicException first) when (inputStart >= 0 && outputStart >= 0)
+            {
+                input.Position = inputStart;
+                output.Position = outputStart;
+                output.SetLength(outputStart);
+                try
+                {
+                    DecryptOnce(input, output, EarlierWindowsPassphraseLine);
+                    Logging.Log.WriteVerboseMessage(LOGTAG, "DecryptedWithEarlierWindowsPassphrase", "Decrypted with the passphrase as earlier versions gave it to GPG on Windows");
+                }
+                catch (System.Security.Cryptography.CryptographicException)
+                {
+                    throw new System.Security.Cryptography.CryptographicException(Strings.EncryptionBase.DecryptionError(first.Message), first);
+                }
+            }
+            catch (System.Security.Cryptography.CryptographicException cex)
+            {
+                throw new System.Security.Cryptography.CryptographicException(Strings.EncryptionBase.DecryptionError(cex.Message), cex);
+            }
+        }
+
+        /// <summary>
+        /// Runs GPG once to decrypt the input into the output
+        /// </summary>
+        /// <param name="input">The encrypted data</param>
+        /// <param name="output">Where the decrypted data goes</param>
+        /// <param name="passphraseLine">The passphrase, as it is written to GPG</param>
+        private void DecryptOnce(Stream input, Stream output, string passphraseLine)
+        {
+            using var cs = this.Execute(m_decryption_args, input, false, passphraseLine);
+            Utility.Utility.CopyStream(cs, output, true);
         }
 
         public override IList<ICommandLineArgument> SupportedCommands
@@ -179,7 +292,9 @@ namespace Duplicati.Library.Encryption
                     new CommandLineArgument(COMMANDLINE_OPTIONS_ENABLE_ARMOR, CommandLineArgument.ArgumentType.Boolean, Strings.GPGEncryption.GpgencryptionenablearmorShort, Strings.GPGEncryption.GpgencryptionenablearmorLong, "false"),
                     new CommandLineArgument(COMMANDLINE_OPTIONS_ENCRYPTION_COMMAND , CommandLineArgument.ArgumentType.String, Strings.GPGEncryption.GpgencryptionencryptioncommandShort, Strings.GPGEncryption.GpgencryptionencryptioncommandLong(GPG_ENCRYPTION_COMMAND, "--encrypt"), GPG_ENCRYPTION_COMMAND),
                     new CommandLineArgument(COMMANDLINE_OPTIONS_DECRYPTION_COMMAND , CommandLineArgument.ArgumentType.String, Strings.GPGEncryption.GpgencryptiondecryptioncommandShort, Strings.GPGEncryption.GpgencryptiondecryptioncommandLong, GPG_DECRYPTION_COMMAND),
+                    new CommandLineArgument(COMMANDLINE_OPTIONS_RECIPIENT, CommandLineArgument.ArgumentType.String, Strings.GPGEncryption.GpgencryptionrecipientShort, Strings.GPGEncryption.GpgencryptionrecipientLong(GPG_RECIPIENT_OPTION, GPG_ASYMMETRIC_ENCRYPTION_COMMAND, COMMANDLINE_OPTIONS_ENCRYPTION_COMMAND, COMMANDLINE_OPTIONS_DECRYPTION_OPTIONS)),
                     new CommandLineArgument(COMMANDLINE_OPTIONS_ENCRYPTION_OPTIONS , CommandLineArgument.ArgumentType.String, Strings.GPGEncryption.GpgencryptionencryptionswitchesShort, Strings.GPGEncryption.GpgencryptionencryptionswitchesLong, GPG_ENCRYPTION_DEFAULT_OPTIONS),
+                    new CommandLineArgument(COMMANDLINE_OPTIONS_CIPHER_ALGO, CommandLineArgument.ArgumentType.Enumeration, Strings.GPGEncryption.GpgencryptioncipheralgoShort, Strings.GPGEncryption.GpgencryptioncipheralgoLong(GPG_CIPHER_ALGO_OPTION, COMMANDLINE_OPTIONS_ENCRYPTION_OPTIONS), null, null, GPG_CIPHER_ALGORITHMS),
                     new CommandLineArgument(COMMANDLINE_OPTIONS_DECRYPTION_OPTIONS, CommandLineArgument.ArgumentType.String, Strings.GPGEncryption.GpgencryptiondecryptionswitchesShort, Strings.GPGEncryption.GpgencryptiondecryptionswitchesLong, GPG_DECRYPTION_DEFAULT_OPTIONS),
                     new CommandLineArgument(COMMANDLINE_OPTIONS_PATH, CommandLineArgument.ArgumentType.Path, Strings.GPGEncryption.GpgprogrampathShort, Strings.GPGEncryption.GpgprogrampathLong, GetGpgProgramPath()),
                 });
@@ -193,7 +308,9 @@ namespace Duplicati.Library.Encryption
         /// </summary>
         /// <param name="args">The commandline arguments</param>
         /// <param name="input">The input stream</param>
-        private Stream Execute(string args, Stream input, bool encrypt)
+        /// <param name="encrypt">True to encrypt, false to decrypt</param>
+        /// <param name="passphraseLine">The passphrase and the end of its line, as it is written to GPG</param>
+        private Stream Execute(string args, Stream input, bool encrypt, string passphraseLine)
         {
             var psi = new System.Diagnostics.ProcessStartInfo
             {
@@ -227,12 +344,13 @@ namespace Duplicati.Library.Encryption
                 //Read the error output while GPG runs, or GPG stops when the pipe is full
                 stderr = p.StandardError.ReadToEndAsync();
 
-                p.StandardInput.WriteLine(m_key);
+                // Not WriteLine: on Windows it ends the line with CRLF, and GPG takes the CR as part of the passphrase
+                p.StandardInput.Write(passphraseLine);
                 p.StandardInput.Flush();
 
                 System.Threading.Thread.Sleep(1000);
                 if (p.HasExited)
-                    throw new Exception(stderr.GetAwaiter().GetResult());
+                    throw new Exception(encrypt ? stderr.GetAwaiter().GetResult() : AddPinentryHint(stderr.GetAwaiter().GetResult()));
             }
             catch (Exception ex)
             {
@@ -259,14 +377,31 @@ namespace Duplicati.Library.Encryption
                 //Prevent blocking of the output buffer
                 copier = StartCopy(p.StandardOutput.BaseStream, input);
 
-                return new GPGStreamWrapper(p, copier, stderr, p.StandardInput.BaseStream);
+                return new GPGStreamWrapper(p, copier, stderr, p.StandardInput.BaseStream, false);
             }
 
             //Prevent blocking of the input buffer
             copier = StartCopy(input, p.StandardInput.BaseStream);
 
-            return new GPGStreamWrapper(p, copier, stderr, p.StandardOutput.BaseStream);
+            return new GPGStreamWrapper(p, copier, stderr, p.StandardOutput.BaseStream, true);
         }
+
+        /// <summary>
+        /// Matches the errors of a decryption where GPG had no way to ask for the passphrase of the private key,
+        /// because it runs in the background. The messages are translated, but these words are not.
+        /// </summary>
+        private static readonly System.Text.RegularExpressions.Regex PinentryError =
+            new(@"pinentry|\bioctl\b", System.Text.RegularExpressions.RegexOptions.Compiled | System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+
+        /// <summary>
+        /// Adds what to do to the error of a decryption, if GPG could not ask for the passphrase of the private key.
+        /// GPG is not told to use the passphrase of the backup without being asked to, as it can be the
+        /// wrong one, and a smart card locks itself after a few wrong ones.
+        /// </summary>
+        /// <param name="message">The error output of GPG</param>
+        /// <returns>The message to show</returns>
+        internal static string AddPinentryHint(string message)
+            => PinentryError.IsMatch(message) ? Strings.GPGEncryption.PinentryHint(message.TrimEnd(), COMMANDLINE_OPTIONS_DECRYPTION_OPTIONS) : message;
 
         /// <summary>
         /// Matches the value of a --passphrase switch, but not --passphrase-fd or --passphrase-file

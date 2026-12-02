@@ -28,6 +28,7 @@ using System.Linq;
 using Duplicati.Library.SQLiteHelper.DBUpdates;
 using Duplicati.Library.SQLiteHelper.DBSchemaUpgrades;
 using System.Globalization;
+using System.Threading;
 
 namespace Duplicati.Library.SQLiteHelper
 {
@@ -80,6 +81,64 @@ namespace Duplicati.Library.SQLiteHelper
         /// The log tag for this class
         /// </summary>
         private static readonly string LOGTAG = Logging.Log.LogTagFromType(typeof(DatabaseUpgrader));
+
+        /// <summary>
+        /// Where the upgrades that run in this call tree report how far they are
+        /// </summary>
+        private static readonly AsyncLocal<Action<float>> progressReporter = new AsyncLocal<Action<float>>();
+
+        /// <summary>
+        /// Reports how far the upgrades that run in this call tree are, until the returned value is disposed.
+        /// An upgrade can take hours on a large database, and the operation that opens the database
+        /// has nothing else to show meanwhile.
+        /// </summary>
+        /// <param name="report">Called with a value from 0 to 1 as the upgrade scripts run</param>
+        /// <returns>A value that stops the reports when disposed</returns>
+        public static IDisposable ReportUpgradeProgressTo(Action<float> report)
+        {
+            var previous = progressReporter.Value;
+            progressReporter.Value = report;
+            return new ProgressScope(previous);
+        }
+
+        /// <summary>
+        /// Puts back the reporter that was used before a <see cref="ReportUpgradeProgressTo"/> call
+        /// </summary>
+        private sealed class ProgressScope : IDisposable
+        {
+            /// <summary>
+            /// The reporter to put back
+            /// </summary>
+            private readonly Action<float> m_previous;
+
+            /// <summary>
+            /// Creates a scope that puts back the given reporter
+            /// </summary>
+            /// <param name="previous">The reporter to put back</param>
+            public ProgressScope(Action<float> previous)
+                => m_previous = previous;
+
+            /// <inheritdoc />
+            public void Dispose()
+                => progressReporter.Value = m_previous;
+        }
+
+        /// <summary>
+        /// The first word of the name of the copy kept before an upgrade:
+        /// &quot;backup &lt;database name&gt; &lt;yyyyMMddHHmmss&gt;.sqlite&quot;
+        /// </summary>
+        private const string BACKUP_FILENAME_PREFIX = "backup";
+
+        /// <summary>
+        /// The first words that earlier releases used, as the prefix was translated
+        /// to the language of the user interface
+        /// </summary>
+        private static readonly string[] TranslatedBackupFilenamePrefixes =
+        [
+            "back-up", "copia de seguridad", "cópia", "cópia de segurança", "copie de rezervă",
+            "kopia", "rezervna kopija", "sauvegarde", "säkerhetskopia", "Sicherung", "yedekleme",
+            "záloha", "резервная копия", "バックアップ", "備份", "备份", "백업"
+        ];
 
         /// <summary> Helper func to evaluate a condition like "sqlitever > 3.8.2" </summary>
         private static bool evalCondition(string cond, IDictionary<string, IComparable> vars)
@@ -446,7 +505,7 @@ namespace Duplicati.Library.SQLiteHelper
                     {
                         backupfile = System.IO.Path.Combine(
                             backupfolder,
-                            Strings.DatabaseUpgrader.BackupFilenamePrefix + " " + System.IO.Path.GetFileNameWithoutExtension(sourcefile) + " " + (DateTime.Now + TimeSpan.FromSeconds(i * 1.5)).ToString("yyyyMMddHHmmss", System.Globalization.CultureInfo.InvariantCulture) + ".sqlite");
+                            BACKUP_FILENAME_PREFIX + " " + System.IO.Path.GetFileNameWithoutExtension(sourcefile) + " " + (DateTime.Now + TimeSpan.FromSeconds(i * 1.5)).ToString("yyyyMMddHHmmss", System.Globalization.CultureInfo.InvariantCulture) + ".sqlite");
 
                         if (i < 9 && System.IO.File.Exists(backupfile))
                             continue;
@@ -486,6 +545,14 @@ namespace Duplicati.Library.SQLiteHelper
                                 System.IO.File.Delete(backupfile);
                         }
 
+                        var report = progressReporter.Value;
+                        var steps = versions.Count - dbversion;
+                        if (steps > 0)
+                        {
+                            Logging.Log.WriteInformationMessage(LOGTAG, "UpgradingDatabase", "Upgrading the database {0} from version {1} to {2}", sourcefile, dbversion, versions.Count);
+                            report?.Invoke(0);
+                        }
+
                         for (int i = dbversion; i < versions.Count; i++)
                         {
                             IDbSchemaUpgrade dbCodeUpgrade;
@@ -505,12 +572,13 @@ namespace Duplicati.Library.SQLiteHelper
                             string versionscript = PreparseSQL(versions[i], preparserVars);
 
                             //We split them to get a better error message
-                            foreach (string c in versionscript.Split(';'))
-                                if (c.Trim().Length > 0)
-                                {
-                                    cmd.CommandText = c;
-                                    cmd.ExecuteNonQuery();
-                                }
+                            var statements = versionscript.Split(';').Where(c => c.Trim().Length > 0).ToList();
+                            for (var j = 0; j < statements.Count; j++)
+                            {
+                                cmd.CommandText = statements[j];
+                                cmd.ExecuteNonQuery();
+                                report?.Invoke((i - dbversion + (j + 1f) / statements.Count) / steps);
+                            }
 
                             if (hookFound)
                             {
@@ -519,6 +587,10 @@ namespace Duplicati.Library.SQLiteHelper
 
                             // after upgrade, db_version should have changed to i + 1. If logic changes, just requery.
                             preparserVars["db_version"] = i + 1;
+
+                            // A version can be only a code change, with no statements
+                            report?.Invoke((i - dbversion + 1f) / steps);
+                            Logging.Log.WriteVerboseMessage(LOGTAG, "UpgradedDatabaseVersion", "Upgraded the database {0} to version {1}", sourcefile, i + 1);
                         }
 
                         if (dbversion < versions.Count)
@@ -552,10 +624,60 @@ namespace Duplicati.Library.SQLiteHelper
                         cmd.Transaction = null;
                         transaction?.Dispose();
                     }
+
+                    if (applied)
+                        DeleteOlderBackups(sourcefile, backupfile);
                 }
             }
 
             SyncSchemaScriptTable(connection, scripts, applied);
+        }
+
+        /// <summary>
+        /// Deletes the copies that earlier upgrades kept of the database. Only the copy from the
+        /// upgrade that just ran is kept: an older copy is from before a later upgrade, and does
+        /// not match the remote files once the database has been used since then. A copy named
+        /// less than a minute ago is kept, as another process upgrading the same database at
+        /// the same time may still be writing or deleting it.
+        /// </summary>
+        /// <param name="sourcefile">The database that was upgraded</param>
+        /// <param name="keep">The copy kept before this upgrade</param>
+        private static void DeleteOlderBackups(string sourcefile, string keep)
+        {
+            var folder = System.IO.Path.GetDirectoryName(sourcefile);
+            var prefixes = new[] { BACKUP_FILENAME_PREFIX }.Concat(TranslatedBackupFilenamePrefixes).Select(Regex.Escape);
+            var pattern = new Regex(
+                "^(" + string.Join("|", prefixes) + ") " + Regex.Escape(System.IO.Path.GetFileNameWithoutExtension(sourcefile)) + @" (?<stamp>[0-9]{14})\.sqlite$",
+                RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+            var recent = DateTime.Now.AddMinutes(-1);
+
+            try
+            {
+                foreach (var file in System.IO.Directory.EnumerateFiles(folder, "*.sqlite"))
+                {
+                    var name = System.IO.Path.GetFileName(file);
+                    var match = pattern.Match(name);
+                    if (!match.Success || string.Equals(name, System.IO.Path.GetFileName(keep), StringComparison.Ordinal))
+                        continue;
+
+                    if (!DateTime.TryParseExact(match.Groups["stamp"].Value, "yyyyMMddHHmmss", CultureInfo.InvariantCulture, DateTimeStyles.None, out var stamp) || stamp > recent)
+                        continue;
+
+                    try
+                    {
+                        System.IO.File.Delete(file);
+                        Logging.Log.WriteInformationMessage(LOGTAG, "DeletedOldDatabaseBackup", "Deleted {0}, a copy kept before an earlier upgrade", file);
+                    }
+                    catch (Exception ex)
+                    {
+                        Logging.Log.WriteWarningMessage(LOGTAG, "DeleteOldDatabaseBackupFailed", ex, "Failed to delete {0}, a copy kept before an earlier upgrade", file);
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                Logging.Log.WriteWarningMessage(LOGTAG, "DeleteOldDatabaseBackupsFailed", ex, "Failed to look for copies kept before earlier upgrades in {0}", folder);
+            }
         }
     }
 

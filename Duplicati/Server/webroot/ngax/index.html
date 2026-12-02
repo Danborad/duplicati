@@ -25,7 +25,6 @@
     <meta name="msapplication-TileImage" content="favicon/ms-icon-144x144.png">
     <meta name="theme-color" content="#ffffff">
 
-    <link rel="stylesheet" type="text/css" href="styles/smoothness/jquery-ui.min.css">
     <link rel="stylesheet" type="text/css" href="styles/default.css" disabled="disabled">
     <link rel="stylesheet" type="text/css" href="styles/dark.css" disabled="disabled">	 
     <link rel="stylesheet" type="text/css" ng-href="styles/{{active_theme}}.css">
@@ -41,26 +40,18 @@
         }
     </script>
 
-    <script type="text/javascript" src="scripts/libs/jquery.min.js"></script>
-    <script type="text/javascript" src="scripts/libs/jquery-ui.min.js"></script>
+    <script type="text/javascript" src="scripts/angular/angular.min.js?v=1.8.3"></script>
+    <script type="text/javascript" src="scripts/angular/angular-route.min.js?v=1.8.3"></script>
 
-    <script type="text/javascript" src="scripts/angular/angular.min.js"></script>
-    <script type="text/javascript" src="scripts/angular/angular-route.min.js"></script>
+    <script type="text/javascript" src="scripts/angular/angular-cookies.min.js?v=1.8.3"></script>
+    <script type="text/javascript" src="scripts/angular/angular-sanitize.min.js?v=1.8.3"></script>
 
-    <script type="text/javascript" src="scripts/angular/angular-loader.min.js"></script>
-    <script type="text/javascript" src="scripts/angular/angular-animate.min.js"></script>
-    <script type="text/javascript" src="scripts/angular/angular-cookies.min.js"></script>
-    <script type="text/javascript" src="scripts/angular/angular-resource.min.js"></script>
-    <script type="text/javascript" src="scripts/angular/angular-sanitize.min.js"></script>
-    <script type="text/javascript" src="scripts/angular/angular-touch.min.js"></script>
-
-    <script type="text/javascript" src="scripts/libs/modal.min.js"></script>
     <script type="text/javascript" src="scripts/libs/dxTree.js"></script>
     <script type="text/javascript" src="scripts/libs/moment-with-locales.min.js"></script>
     <script type="text/javascript" src="scripts/libs/clipboard.min.js"></script>
     <script type="text/javascript" src="scripts/libs/ngclipboard.min.js"></script>
 
-    <script type="text/javascript" src="scripts/libs/angular-gettext.min.js"></script>
+    <script type="text/javascript" src="scripts/libs/angular-gettext.min.js?v=2.4.2"></script>
 
     <script type="text/javascript" src="scripts/app.js?v=2.0.0.7"></script>
     <script type="text/javascript" src="scripts/menu.js?v=2.0.0.7"></script>
@@ -141,7 +132,7 @@
                 </div>
             </div>
 
-            <a href class="menubutton hidden" data-target="mainmenu" translate>Menu</a>
+            <a href class="menubutton hidden" data-target="mainmenu"><span translate>Menu</span></a>
 
             <div class="action-icons-small">
                 <button class="pause" ng-class="{'active': state.programState != 'Running'}" ng-click="pauseOptions()" title="{{state.programState == 'Running' ? 'Click to see the pause options' : 'Click to resume'}}"></button>

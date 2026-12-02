@@ -53,6 +53,19 @@ namespace Duplicati.Library.Backend
         /// The use legacy propfind parsing option name
         /// </summary>
         private const string USE_LEGACY_PROPFIND_PARSING_OPTION = "use-legacy-parsing";
+        /// <summary>
+        /// The client certificate option name
+        /// </summary>
+        private const string CLIENT_CERTIFICATE_OPTION = "webdav-client-certificate";
+        /// <summary>
+        /// The client certificate password option name
+        /// </summary>
+        private const string CLIENT_CERTIFICATE_PASSWORD_OPTION = "webdav-client-certificate-password";
+
+        /// <summary>
+        /// The client certificate to present to the server, if any
+        /// </summary>
+        private readonly System.Security.Cryptography.X509Certificates.X509Certificate2? m_clientCertificate;
 
         /// <summary>
         /// The credentials to use for the connection
@@ -253,6 +266,21 @@ namespace Duplicati.Library.Backend
             m_useLegacyParsing = Utility.Utility.ParseBoolOption(options, USE_LEGACY_PROPFIND_PARSING_OPTION);
             m_debugPropfindFile = options.GetValueOrDefault(DEBUG_PROPFIND_FILE_OPTION);
 
+            var clientCertificatePath = options.GetValueOrDefault(CLIENT_CERTIFICATE_OPTION);
+            if (!string.IsNullOrWhiteSpace(clientCertificatePath))
+            {
+                try
+                {
+                    m_clientCertificate = System.Security.Cryptography.X509Certificates.X509CertificateLoader.LoadPkcs12FromFile(
+                        clientCertificatePath,
+                        options.GetValueOrDefault(CLIENT_CERTIFICATE_PASSWORD_OPTION));
+                }
+                catch (Exception ex)
+                {
+                    throw new UserInformationException(Strings.WEBDAV.ClientCertificateLoadError(clientCertificatePath, ex.Message), "WebDAVClientCertificateLoadFailed", ex);
+                }
+            }
+
             // Explicitly support setups with no username and password
             if (m_forceDigestAuthentication && m_userInfo == null)
                 throw new UserInformationException(Strings.WEBDAV.UsernameRequired, "UsernameRequired");
@@ -444,6 +472,12 @@ namespace Duplicati.Library.Backend
             {
                 var httpHandler = new HttpClientHandler();
                 HttpClientHelper.ConfigureHandlerCertificateValidator(httpHandler, m_certificateOptions.AcceptAllCertificates, m_certificateOptions.AcceptSpecificCertificateHashes, m_certificateOptions.IgnoreRevocationFailure);
+
+                if (m_clientCertificate != null)
+                {
+                    httpHandler.ClientCertificateOptions = ClientCertificateOption.Manual;
+                    httpHandler.ClientCertificates.Add(m_clientCertificate);
+                }
 
                 if (m_useIntegratedAuthentication)
                 {
@@ -652,6 +686,8 @@ namespace Duplicati.Library.Backend
             new CommandLineArgument(DEBUG_PROPFIND_FILE_OPTION, CommandLineArgument.ArgumentType.Path, Strings.WEBDAV.DescriptionDebugPropfindShort, Strings.WEBDAV.DescriptionDebugPropfindLong),
             new CommandLineArgument(USE_EXTENDED_PROPFIND_OPTION, CommandLineArgument.ArgumentType.Boolean, Strings.WEBDAV.DescriptionUseExtendedPropfindShort, Strings.WEBDAV.DescriptionUseExtendedPropfindLong),
             new CommandLineArgument(USE_LEGACY_PROPFIND_PARSING_OPTION, CommandLineArgument.ArgumentType.Boolean, Strings.WEBDAV.DescriptionUseLegacyPropfindParsingShort, Strings.WEBDAV.DescriptionUseLegacyPropfindParsingLong, "false"),
+            new CommandLineArgument(CLIENT_CERTIFICATE_OPTION, CommandLineArgument.ArgumentType.Path, Strings.WEBDAV.DescriptionClientCertificateShort, Strings.WEBDAV.DescriptionClientCertificateLong),
+            new CommandLineArgument(CLIENT_CERTIFICATE_PASSWORD_OPTION, CommandLineArgument.ArgumentType.Password, Strings.WEBDAV.DescriptionClientCertificatePasswordShort, Strings.WEBDAV.DescriptionClientCertificatePasswordLong),
             .. SslOptionsHelper.GetOptions(),
             .. TimeoutOptionsHelper.GetOptions()
         ];
@@ -674,10 +710,45 @@ namespace Duplicati.Library.Backend
         {
             await Utility.Utility.WithTimeout(m_timeouts.ShortTimeout, cancelToken, async ct =>
             {
-                using var request = CreateRequest(string.Empty, new HttpMethod("MKCOL"));
-                using var response = await GetHttpClient().SendAsync(request, ct).ConfigureAwait(false);
+                using var response = await CreateFolderWithParentsAsync(m_baseUri, ct).ConfigureAwait(false);
                 response.EnsureSuccessStatusCode();
             }).ConfigureAwait(false);
+        }
+
+        /// <summary>
+        /// Creates a folder. The server answers with a conflict when the parent folder
+        /// does not exist, and that is then created first.
+        /// </summary>
+        /// <param name="folder">The url of the folder, ending with a slash</param>
+        /// <param name="cancelToken">The cancellation token</param>
+        /// <returns>The response for the folder</returns>
+        private async Task<HttpResponseMessage> CreateFolderWithParentsAsync(System.Uri folder, CancellationToken cancelToken)
+        {
+            var response = await SendMkcolAsync(folder, cancelToken).ConfigureAwait(false);
+
+            var parent = new System.Uri(folder, "..");
+            if (response.StatusCode != HttpStatusCode.Conflict || parent.AbsolutePath.Length < 2 || parent == folder)
+                return response;
+
+            using (var parentResponse = await CreateFolderWithParentsAsync(parent, cancelToken).ConfigureAwait(false))
+                if (!parentResponse.IsSuccessStatusCode)
+                    return response;
+
+            response.Dispose();
+            return await SendMkcolAsync(folder, cancelToken).ConfigureAwait(false);
+        }
+
+        /// <summary>
+        /// Sends the request that creates a folder
+        /// </summary>
+        /// <param name="folder">The url of the folder</param>
+        /// <param name="cancelToken">The cancellation token</param>
+        /// <returns>The response</returns>
+        private async Task<HttpResponseMessage> SendMkcolAsync(System.Uri folder, CancellationToken cancelToken)
+        {
+            using var request = CreateRequest(string.Empty, new HttpMethod("MKCOL"));
+            request.RequestUri = folder;
+            return await GetHttpClient().SendAsync(request, cancelToken).ConfigureAwait(false);
         }
 
         #endregion
@@ -686,7 +757,7 @@ namespace Duplicati.Library.Backend
 
         public void Dispose()
         {
-
+            m_clientCertificate?.Dispose();
         }
 
         #endregion
@@ -731,15 +802,18 @@ namespace Duplicati.Library.Backend
                 // since the epoch; other servers ignore it
                 if (lastModifiedUtc.HasValue)
                     request.Headers.Add("X-OC-Mtime", Utility.Utility.NormalizeDateTimeToEpochSeconds(lastModifiedUtc.Value).ToString(System.Globalization.CultureInfo.InvariantCulture));
-                using var timeoutStream = stream.ObserveReadTimeout(m_timeouts.ReadWriteTimeout, false, TimeoutMode.Gap);
-                request.Content = new StreamContent(timeoutStream);
-                request.Content.Headers.ContentLength = stream.Length;
-                request.Content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("application/octet-stream");
                 request.Version = HttpVersion.Version11;
 
-                using var response = await GetHttpClient().SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancelToken).ConfigureAwait(false);
+                await Utility.Utility.WithUploadTimeout(stream, m_timeouts.ReadWriteTimeout, m_timeouts.UploadCompletionTimeout, cancelToken, async (timeoutStream, ct) =>
+                {
+                    request.Content = new StreamContent(timeoutStream);
+                    request.Content.Headers.ContentLength = stream.Length;
+                    request.Content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("application/octet-stream");
 
-                response.EnsureSuccessStatusCode();
+                    using var response = await GetHttpClient().SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
+
+                    response.EnsureSuccessStatusCode();
+                }).ConfigureAwait(false);
             }
             catch (HttpRequestException wex)
             {

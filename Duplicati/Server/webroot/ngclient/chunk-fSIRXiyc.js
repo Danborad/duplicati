@@ -1,0 +1,1 @@
+var o=[{path:``,redirectTo:`destination`,pathMatch:`full`},{path:`destination`,loadComponent:()=>import(`./chunk-0CeGRKMI.js`)},{path:`encryption`,loadComponent:()=>import(`./chunk-BRhvXr-n.js`)},{path:`select-config`,loadComponent:()=>import(`./chunk-TXWeoobn.js`)}];export{o as default};

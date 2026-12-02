@@ -102,6 +102,16 @@ namespace Duplicati.Server.Database
         public bool Enabled { get; set; } = true;
 
         /// <summary>
+        /// The ID of the backup this backup runs after, or <c>null</c> if it does not follow another backup.
+        /// </summary>
+        public string RunAfterBackupID { get; set; }
+
+        /// <summary>
+        /// The outcome the run of <see cref="RunAfterBackupID"/> must have for this backup to be queued.
+        /// </summary>
+        public RunAfterCondition RunAfterCondition { get; set; } = RunAfterCondition.Success;
+
+        /// <summary>
         /// The backup source folders and files
         /// </summary>
         public string[] Sources { get; set; }
@@ -137,19 +147,9 @@ namespace Duplicati.Server.Database
         /// </summary>
         private void SanitizeTargetUrl()
         {
-            var url = new Duplicati.Library.Utility.RelaxedUri(this.TargetURL);
-            NameValueCollection filteredParameters = new NameValueCollection();
-            if (url.Query != null)
-            {
-                // We cannot use url.QueryParameters since it contains decoded parameter values, which
-                // breaks assumptions made by the decode_uri function in AppUtils.js. Since we are simply
-                // removing password parameters, we will leave the parameters as they are in the target URL.
-                filteredParameters = url.GetEncodedQueryParameters();
-                foreach (var field in Connection.PasswordFieldNames)
-                    filteredParameters.Remove(field);
-            }
-            url = url.SetQuery(Duplicati.Library.Utility.UrlEncoding.BuildUriQuery(filteredParameters, true));
-            this.TargetURL = url.ToString();
+            // The rest of the URL is kept as it is written, as the encoded values are what the
+            // decode_uri function in AppUtils.js expects
+            this.TargetURL = QuerystringMasking.Remove(this.TargetURL, Connection.PasswordFieldNames);
         }
 
         /// <summary>
@@ -173,17 +173,9 @@ namespace Duplicati.Server.Database
                 if (SourceMasking.IsSpecialSource(this.Sources[i]))
                 {
                     var urlString = SourceMasking.ExtractUrl(this.Sources[i]);
-                    var url = new Library.Utility.RelaxedUri(urlString);
-
-                    if (url.Query != null)
-                    {
-                        var filteredParameters = url.GetEncodedQueryParameters();
-                        foreach (var field in Connection.PasswordFieldNames)
-                            filteredParameters.Remove(field);
-
-                        url = url.SetQuery(Library.Utility.UrlEncoding.BuildUriQuery(filteredParameters, true));
-                        this.Sources[i] = SourceMasking.ReplaceUrl(this.Sources[i], url.ToString());
-                    }
+                    var sanitized = QuerystringMasking.Remove(urlString, Connection.PasswordFieldNames);
+                    if (sanitized != urlString)
+                        this.Sources[i] = SourceMasking.ReplaceUrl(this.Sources[i], sanitized);
                 }
             }
         }
@@ -210,13 +202,64 @@ namespace Duplicati.Server.Database
                 if (target == null || string.IsNullOrEmpty(target.TargetUrl))
                     continue;
 
-                var url = new Duplicati.Library.Utility.RelaxedUri(target.TargetUrl);
-                var filteredParameters = url.GetEncodedQueryParameters();
-                foreach (var field in Connection.PasswordFieldNames)
-                    filteredParameters.Remove(field);
-                url = url.SetQuery(Duplicati.Library.Utility.UrlEncoding.BuildUriQuery(filteredParameters, true));
-                target.TargetUrl = url.ToString();
+                target.TargetUrl = QuerystringMasking.Remove(target.TargetUrl, Connection.PasswordFieldNames);
             }
+        }
+
+        /// <summary>
+        /// Reads the value of an option of a secondary destination as text
+        /// </summary>
+        /// <param name="value">The value, which is a string or the JSON it was read from</param>
+        /// <returns>The text, or null if the value is not a string</returns>
+        private static string TargetOptionText(object value)
+            => value switch
+            {
+                string text => text,
+                System.Text.Json.JsonElement { ValueKind: System.Text.Json.JsonValueKind.String } element => element.GetString(),
+                _ => null
+            };
+
+        /// <summary>
+        /// Checks if an option of a secondary destination holds the password placeholder
+        /// </summary>
+        /// <param name="target">The secondary destination</param>
+        /// <returns><c>true</c> if an option holds the placeholder; otherwise <c>false</c></returns>
+        internal static bool HasMaskedTargetOption(ITargetUrlEntry target)
+            => target?.Options != null && target.Options.Values.Any(x => Connection.IsPasswordPlaceholder(TargetOptionText(x)));
+
+        /// <summary>
+        /// Replaces the options of a secondary destination that hold a secret with the password placeholder
+        /// </summary>
+        /// <param name="options">The options of the destination</param>
+        /// <param name="protectedNames">The names of the options that hold a secret</param>
+        /// <returns>The options without the secrets</returns>
+        private static Dictionary<string, object> MaskTargetOptions(Dictionary<string, object> options, IReadOnlySet<string> protectedNames)
+            => options == null || !options.Keys.Any(protectedNames.Contains)
+                ? options
+                : options.ToDictionary(
+                    x => x.Key,
+                    x => protectedNames.Contains(x.Key) ? (object)Connection.PASSWORD_PLACEHOLDER : x.Value,
+                    options.Comparer);
+
+        /// <summary>
+        /// Puts the stored secrets back in the options of a secondary destination that hold the password placeholder
+        /// </summary>
+        /// <param name="target">The secondary destination</param>
+        /// <param name="previous">The stored destination with the same key, if there is one</param>
+        private static void UnmaskTargetOptions(ITargetUrlEntry target, ITargetUrlEntry previous)
+        {
+            if (!HasMaskedTargetOption(target))
+                return;
+
+            var prevOptions = new Dictionary<string, object>(previous?.Options ?? [], StringComparer.OrdinalIgnoreCase);
+            target.Options = target.Options.ToDictionary(
+                x => x.Key,
+                x => !Connection.IsPasswordPlaceholder(TargetOptionText(x.Value))
+                    ? x.Value
+                    : prevOptions.TryGetValue(x.Key, out var prevValue)
+                        ? prevValue
+                        : throw new InvalidOperationException($"Cannot unmask option '{x.Key}' of the target URL with key '{target.TargetUrlKey}' because it did not exist in the previous configuration."),
+                target.Options.Comparer);
         }
 
         /// <inheritdoc/>
@@ -230,7 +273,10 @@ namespace Duplicati.Server.Database
             if (AdditionalTargetURLs != null)
                 foreach (var target in AdditionalTargetURLs)
                     if (target != null)
+                    {
                         target.TargetUrl = QuerystringMasking.Mask(target.TargetUrl, protectedNames);
+                        target.Options = MaskTargetOptions(target.Options, protectedNames);
+                    }
 
             if (Settings != null)
                 foreach (var setting in Settings)
@@ -246,11 +292,18 @@ namespace Duplicati.Server.Database
 
             // If there is a connection string ID, and it is different from the previous one,
             // the user has changed the connection strings source
-            var constr = ConnectionStringID > 0 && ConnectionStringID != previous.ConnectionStringID
+            var constrChanged = ConnectionStringID > 0 && ConnectionStringID != previous.ConnectionStringID;
+            var constr = constrChanged
                 ? connectionStrings.GetValueOrDefault(previous.ConnectionStringID)
                 : previous.TargetURL;
 
-            TargetURL = QuerystringMasking.Unmask(TargetURL, [constr, previous.TargetURL]);
+            // The values are only copied from a URL with the same destination as the new URL,
+            // so the connection string that the user changed to is the first place to look
+            var newConstr = constrChanged ? connectionStrings.GetValueOrDefault(ConnectionStringID) : null;
+
+            // An empty target is left for the validation to report, rather than failing here
+            if (!string.IsNullOrEmpty(TargetURL))
+                TargetURL = QuerystringMasking.Unmask(TargetURL, [newConstr, constr, previous.TargetURL]);
             Sources = SourceMasking.UnmaskSources(Sources, previous.Sources);
 
             // Unmask additional target URLs
@@ -264,15 +317,20 @@ namespace Duplicati.Server.Database
 
                 foreach (var target in AdditionalTargetURLs)
                 {
+                    if (target != null)
+                        UnmaskTargetOptions(target, prevTargets.GetValueOrDefault(target.TargetUrlKey));
+
                     if (target != null && Connection.UrlContainsPasswordPlaceholder(target.TargetUrl))
                     {
                         if (prevTargets.TryGetValue(target.TargetUrlKey, out var prevValue))
                         {
-                            var prevTarget = target.ConnectionStringID > 0 && target.ConnectionStringID != prevValue.ConnectionStringID
+                            var targetConstrChanged = target.ConnectionStringID > 0 && target.ConnectionStringID != prevValue.ConnectionStringID;
+                            var prevTarget = targetConstrChanged
                                 ? connectionStrings.GetValueOrDefault(prevValue.ConnectionStringID)
                                 : prevValue.TargetUrl;
+                            var newTarget = targetConstrChanged ? connectionStrings.GetValueOrDefault(target.ConnectionStringID) : null;
 
-                            target.TargetUrl = QuerystringMasking.Unmask(target.TargetUrl, [prevTarget, prevValue.TargetUrl]);
+                            target.TargetUrl = QuerystringMasking.Unmask(target.TargetUrl, [newTarget, prevTarget, prevValue.TargetUrl]);
                         }
                         else if (target.ConnectionStringID > 0)
                         {
@@ -310,6 +368,8 @@ namespace Duplicati.Server.Database
                 ConnectionStringID = this.ConnectionStringID,
                 OperationType = this.OperationType,
                 Enabled = this.Enabled,
+                RunAfterBackupID = this.RunAfterBackupID,
+                RunAfterCondition = this.RunAfterCondition,
                 DBPath = this.DBPath,
                 Sources = (string[])this.Sources?.Clone() ?? [],
                 Settings = this.Settings?.Select(s => new Setting { Name = s.Name, Value = s.Value, Filter = s.Filter }).ToArray() ?? [],

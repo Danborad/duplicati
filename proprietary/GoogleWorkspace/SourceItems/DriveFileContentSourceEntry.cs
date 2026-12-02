@@ -42,24 +42,7 @@ internal class DriveFileContentSourceEntry(SourceProvider provider, string? stat
     /// <param name="cancellationToken">The cancellation token</param>
     /// <returns>The content</returns>
     private Task<Stream> OpenAsync(CancellationToken cancellationToken)
-    {
-        if (GoogleMimeTypes.IsGoogleDoc(file.MimeType))
-        {
-            // A Docs Editors file has no binary content; it is exported. The size Drive lists
-            // for it is its storage footprint, not the size of the export, so no length is given
-            var request = driveService.Files.Export(file.Id, GoogleMimeTypes.GetExportMimeType(file.MimeType));
-            return GoogleDownloads.OpenMediaAsync(request, null, provider.ApiHelper.Timeouts.ReadWriteTimeout, $"file {file.Id}", cancellationToken);
-        }
-        else
-        {
-            // Binary content is read straight from the connection, whatever its size; the
-            // service's client carries the credentials and the retries of the request
-            var request = driveService.Files.Get(file.Id);
-            request.SupportsAllDrives = true;
-            request.Alt = FilesResource.GetRequest.AltEnum.Media;
-            return GoogleDownloads.OpenMediaAsync(request, file.Size, provider.ApiHelper.Timeouts.ReadWriteTimeout, $"file {file.Id}", cancellationToken);
-        }
-    }
+        => GoogleDownloads.OpenDriveFileAsync(driveService, file.Id, file.MimeType, file.Size, provider.ApiHelper.Timeouts.ReadWriteTimeout, cancellationToken);
 
     public override Task<Dictionary<string, string?>> GetMinorMetadata(CancellationToken cancellationToken)
     {

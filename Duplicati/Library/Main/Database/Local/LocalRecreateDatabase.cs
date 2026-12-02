@@ -92,6 +92,10 @@ namespace Duplicati.Library.Main.Database.Local
         /// </summary>
         private SqliteCommand m_insertTempBlockListHash = null!;
         /// <summary>
+        /// Adds a blocklist hash to the temporary table of blocklists that are not yet turned into blocks and blockset entries.
+        /// </summary>
+        private SqliteCommand m_insertPendingBlockListHash = null!;
+        /// <summary>
         /// Inserts or ignores a file hash, block hash, and block size into the temporary small blockset table.
         /// </summary>
         private SqliteCommand m_insertSmallBlockset = null!;
@@ -132,6 +136,11 @@ namespace Duplicati.Library.Main.Database.Local
         /// Temporary table name for small blocksets, containing file hashes, block hashes, and block sizes.
         /// </summary>
         private string m_tempsmalllist = null!;
+        /// <summary>
+        /// Temporary table name for the blocklist hashes in the temporary blocklist table that
+        /// <see cref="FindMissingBlocklistHashesAsync"/> or <see cref="AddBlockAndBlockSetEntryFromTempAsync"/> has not yet turned into blocks and blockset entries.
+        /// </summary>
+        private string m_temppendingblocklist = null!;
 
         /// <summary>
         /// A lookup table that prevents multiple downloads of the same volume.
@@ -145,9 +154,17 @@ namespace Duplicati.Library.Main.Database.Local
         /// <param name="blockhashsize">The size of the block hashes.</param>
         /// <param name="temptable">The name of the temporary table containing blocklist hashes and indices.</param>
         /// <param name="fullBlockListBlockCount">The number of blocks in the full block list, used to calculate the full index.</param>
+        /// <param name="pendingtable">If set, the name of a temporary table of blocklist hashes; only the entries of these blocklists are selected.</param>
         /// <returns>A SQL query string that selects blocklist entries with their full index and block size.</returns>
-        private static string SELECT_BLOCKLIST_ENTRIES(long blocksize, long blockhashsize, string temptable, long fullBlockListBlockCount)
+        private static string SELECT_BLOCKLIST_ENTRIES(long blocksize, long blockhashsize, string temptable, long fullBlockListBlockCount, string? pendingtable = null)
         {
+            var pendingFilter = pendingtable == null
+                ? ""
+                : $@"
+                                    AND ""A"".""Hash"" IN (
+                                        SELECT ""BlockListHash""
+                                        FROM ""{pendingtable}""
+                                    )";
             var str_blocksize = Library.Utility.Utility.FormatInvariantValue(blocksize);
             var str_blockhashsize = Library.Utility.Utility.FormatInvariantValue(blockhashsize);
             var str_fullBlockListBlockCount = Library.Utility.Utility.FormatInvariantValue(fullBlockListBlockCount);
@@ -175,7 +192,7 @@ namespace Duplicati.Library.Main.Database.Local
                                     ""BlocklistHash"" ""A"",
                                     ""Blockset"" ""B""
                                 WHERE
-                                    ""B"".""ID"" = ""A"".""BlocksetID""
+                                    ""B"".""ID"" = ""A"".""BlocksetID""{pendingFilter}
                             ) ""C"",
                             ""Block"" ""D""
                         WHERE
@@ -209,6 +226,7 @@ namespace Duplicati.Library.Main.Database.Local
 
             dbnew.m_tempblocklist = $"TempBlocklist_{Library.Utility.Utility.GetHexGuid()}";
             dbnew.m_tempsmalllist = $"TempSmalllist_{Library.Utility.Utility.GetHexGuid()}";
+            dbnew.m_temppendingblocklist = $"TempPendingBlocklist_{Library.Utility.Utility.GetHexGuid()}";
 
             if (dbnew.m_connection == null)
                 throw new Exception("Connection is null");
@@ -230,29 +248,25 @@ namespace Duplicati.Library.Main.Database.Local
                 .ConfigureAwait(false);
 
             await cmd.ExecuteNonQueryAsync($@"
-                CREATE TEMPORARY TABLE ""{dbnew.m_tempsmalllist}"" (
-                    ""FileHash"" TEXT NOT NULL,
-                    ""BlockHash"" TEXT NOT NULL,
-                    ""BlockSize"" INTEGER NOT NULL
+                CREATE TEMPORARY TABLE ""{dbnew.m_temppendingblocklist}"" (
+                    ""BlockListHash"" TEXT NOT NULL PRIMARY KEY
                 )
             ", token)
                 .ConfigureAwait(false);
 
+            // The small files and metadata, which have a single block. The temporary tables are kept in memory,
+            // and this has two rows for every small file (#7538), so it is kept small:
+            // - The key is the only index. The content decides both hashes, so a file hash and size
+            //   has a single block hash, and the queries only scan this table.
+            // - "BlockHash" is NULL when it equals "FileHash", which it does when the block and the
+            //   file are hashed with the same algorithm. Read it with COALESCE("BlockHash", "FileHash").
             await cmd.ExecuteNonQueryAsync($@"
-                CREATE UNIQUE INDEX ""Index_File_{dbnew.m_tempsmalllist}""
-                ON ""{dbnew.m_tempsmalllist}"" (
-                    ""FileHash"",
-                    ""BlockSize""
-                );
-            ", token)
-                .ConfigureAwait(false);
-
-            await cmd.ExecuteNonQueryAsync($@"
-                CREATE UNIQUE INDEX ""Index_Block_{dbnew.m_tempsmalllist}""
-                ON ""{dbnew.m_tempsmalllist}"" (
-                    ""BlockHash"",
-                    ""BlockSize""
-                );
+                CREATE TEMPORARY TABLE ""{dbnew.m_tempsmalllist}"" (
+                    ""FileHash"" TEXT NOT NULL,
+                    ""BlockHash"" TEXT NULL,
+                    ""BlockSize"" INTEGER NOT NULL,
+                    PRIMARY KEY (""FileHash"", ""BlockSize"")
+                ) WITHOUT ROWID
             ", token)
                 .ConfigureAwait(false);
 
@@ -344,6 +358,12 @@ namespace Duplicati.Library.Main.Database.Local
             ", token)
                 .ConfigureAwait(false);
 
+            dbnew.m_insertPendingBlockListHash = await dbnew.m_connection.CreateCommandAsync($@"
+                INSERT OR IGNORE INTO ""{dbnew.m_temppendingblocklist}"" (""BlockListHash"")
+                VALUES (@BlocklistHash)
+            ", token)
+                .ConfigureAwait(false);
+
             dbnew.m_insertSmallBlockset = await dbnew.m_connection.CreateCommandAsync($@"
                 INSERT OR IGNORE INTO ""{dbnew.m_tempsmalllist}"" (
                     ""FileHash"",
@@ -352,7 +372,7 @@ namespace Duplicati.Library.Main.Database.Local
                 )
                 VALUES (
                     @FileHash,
-                    @BlockHash,
+                    NULLIF(@BlockHash, @FileHash),
                     @BlockSize
                 )
             ", token)
@@ -455,7 +475,7 @@ namespace Duplicati.Library.Main.Database.Local
 
             var selectSmallBlocks = $@"
                 SELECT
-                    ""BlockHash"",
+                    COALESCE(""BlockHash"", ""FileHash"") AS ""BlockHash"",
                     ""BlockSize""
                 FROM ""{m_tempsmalllist}""
             ";
@@ -465,7 +485,7 @@ namespace Duplicati.Library.Main.Database.Local
                     ""BlockHash"" AS ""FullHash"",
                     ""BlockSize"" AS ""Length""
                 FROM (
-                    {SELECT_BLOCKLIST_ENTRIES(blocksize, hashsize, m_tempblocklist, blocksize / hashsize)}
+                    {SELECT_BLOCKLIST_ENTRIES(blocksize, hashsize, m_tempblocklist, blocksize / hashsize, m_temppendingblocklist)}
                 )
             ";
 
@@ -530,7 +550,7 @@ namespace Duplicati.Library.Main.Database.Local
                     ""D"".""FullIndex"" AS ""Index"",
                     ""F"".""ID"" AS ""BlockID""
                 FROM
-                    ({SELECT_BLOCKLIST_ENTRIES(blocksize, hashsize, m_tempblocklist, blocksize / hashsize)}) ""D"",
+                    ({SELECT_BLOCKLIST_ENTRIES(blocksize, hashsize, m_tempblocklist, blocksize / hashsize, m_temppendingblocklist)}) ""D"",
                     ""BlocklistHash"" ""E"",
                     ""Block"" ""F"",
                     ""Block"" ""G""
@@ -554,7 +574,7 @@ namespace Duplicati.Library.Main.Database.Local
                     ""{m_tempsmalllist}"" ""S""
                 WHERE
                     ""Blockset"".""Fullhash"" = ""S"".""FileHash""
-                    AND ""S"".""BlockHash"" = ""Block"".""Hash""
+                    AND COALESCE(""S"".""BlockHash"", ""S"".""FileHash"") = ""Block"".""Hash""
                     AND ""S"".""BlockSize"" = ""Block"".""Size""
                     AND ""Blockset"".""Length"" = ""S"".""BlockSize""
                     AND ""Blockset"".""Length"" <= {Library.Utility.Utility.FormatInvariantValue(blocksize)}
@@ -619,6 +639,34 @@ namespace Duplicati.Library.Main.Database.Local
                 throw new Exception("The recreate failed, please create a bug-report from this database and send it to the developers for further analysis");
             }
 
+            // A blocklist is done once every blockset that uses it has the blocklist block, with its size, in the Block table:
+            // its blocks and blockset entries are then in place, and processing it again adds nothing.
+            // The others stay pending, as a later volume may hold the blocklist block.
+            // BlocklistHash has no index on Hash, so the unfinished blocklists are collected in one pass:
+            // looking them up per pending row read the whole table for each row.
+            var str_fullBlockListBlockCount = Library.Utility.Utility.FormatInvariantValue(blocksize / hashsize);
+            var str_blocksize = Library.Utility.Utility.FormatInvariantValue(blocksize);
+            var str_hashsize = Library.Utility.Utility.FormatInvariantValue(hashsize);
+            await cmd.ExecuteNonQueryAsync($@"
+                DELETE FROM ""{m_temppendingblocklist}""
+                WHERE ""BlockListHash"" NOT IN (
+                    SELECT ""A"".""Hash""
+                    FROM ""BlocklistHash"" ""A""
+                    WHERE
+                        NOT EXISTS (
+                            SELECT 1
+                            FROM
+                                ""Blockset"" ""B"",
+                                ""Block"" ""D""
+                            WHERE
+                                ""B"".""ID"" = ""A"".""BlocksetID""
+                                AND ""D"".""Hash"" = ""A"".""Hash""
+                                AND ""D"".""Size"" = MIN({str_fullBlockListBlockCount} * {str_hashsize}, (((""B"".""Length"" + {str_blocksize} - 1) / {str_blocksize}) - (""A"".""Index"" * ({str_fullBlockListBlockCount}))) * {str_hashsize})
+                        )
+                )
+            ", token)
+                .ConfigureAwait(false);
+
             await m_rtr.CommitAsync(token: token).ConfigureAwait(false);
         }
 
@@ -650,14 +698,14 @@ namespace Duplicati.Library.Main.Database.Local
             var extra = hashOnly ? "" : $@"
                     UNION
                     SELECT
-                        ""TS"".""BlockHash"",
+                        COALESCE(""TS"".""BlockHash"", ""TS"".""FileHash"") AS ""BlockHash"",
                         ""TS"".""BlockSize""
                     FROM ""{m_tempsmalllist}"" ""TS""
                     WHERE NOT EXISTS (
-                        SELECT ""X""
+                        SELECT 1
                         FROM Block AS ""B""
                         WHERE
-                            ""B"".""Hash"" =  ""TS"".""BlockHash""
+                            ""B"".""Hash"" = COALESCE(""TS"".""BlockHash"", ""TS"".""FileHash"")
                             AND ""B"".""Size"" = ""TS"".""BlockSize""
                     )
                 ";
@@ -684,7 +732,12 @@ namespace Duplicati.Library.Main.Database.Local
                             ""TBL"".""Index"" FROM ""{m_tempblocklist}"" ""TBL""
                         LEFT OUTER JOIN ""Block"" ""B""
                             ON (""B"".""Hash"" = ""TBL"".""BlockHash"")
-                        WHERE ""B"".""Hash"" IS NULL
+                        WHERE
+                            ""B"".""Hash"" IS NULL
+                            AND ""TBL"".""BlockListHash"" IN (
+                                SELECT ""BlockListHash""
+                                FROM ""{m_temppendingblocklist}""
+                            )
                     ) ""NB""
                     JOIN ""BlocklistHash"" ""BH""
                         ON (""BH"".""Hash"" = ""NB"".""BlocklistHash"")
@@ -709,7 +762,7 @@ namespace Duplicati.Library.Main.Database.Local
                         )
                     JOIN ""Block"" ""BL""
                         ON (
-                            ""BL"".""Hash"" = ""TS"".""BlockHash""
+                            ""BL"".""Hash"" = COALESCE(""TS"".""BlockHash"", ""TS"".""FileHash"")
                             AND ""BL"".""Size"" = ""TS"".""BlockSize""
                         )
                     LEFT OUTER JOIN ""BlocksetEntry"" ""BE""
@@ -739,7 +792,12 @@ namespace Duplicati.Library.Main.Database.Local
                             BE.""BlockSetID"" = ""BH"".""BlocksetID""
                             AND BE.""Index"" = (""BH"".""Index"" * {str_blocksize_per_hashsize})+""TBL"".""Index""
                         )
-                WHERE ""BE"".""BlockSetID"" IS NULL
+                WHERE
+                    ""BE"".""BlockSetID"" IS NULL
+                    AND ""TBL"".""BlockListHash"" IN (
+                        SELECT ""BlockListHash""
+                        FROM ""{m_temppendingblocklist}""
+                    )
                 {extra}
             ";
 
@@ -751,6 +809,11 @@ namespace Duplicati.Library.Main.Database.Local
 
                 // Insert corresponding entries into blockset
                 await cmd.ExecuteNonQueryAsync(insertBlocksetEntriesCommand, token)
+                    .ConfigureAwait(false);
+
+                // Every block of the pending blocklists is now in the Block table, and every blockset that uses them
+                // has its entries, so processing them again adds nothing
+                await cmd.ExecuteNonQueryAsync($@"DELETE FROM ""{m_temppendingblocklist}""", token)
                     .ConfigureAwait(false);
             }
             catch (Exception ex)
@@ -1084,6 +1147,12 @@ namespace Duplicati.Library.Main.Database.Local
                     .ConfigureAwait(false);
             }
 
+            await m_insertPendingBlockListHash
+                .SetTransaction(m_rtr)
+                .SetParameterValue("@BlocklistHash", hash)
+                .ExecuteNonQueryAsync(true, token)
+                .ConfigureAwait(false);
+
             return true;
         }
 
@@ -1160,15 +1229,24 @@ namespace Duplicati.Library.Main.Database.Local
                     WHERE ""A"".""Hash"" = ""Block"".""Hash""
                 ";
 
+            // A blocklist whose own block is in no known volume, as when only a damaged index file listed it,
+            // is not found through the blocks, so the missing blocklists are also counted by themselves
             var countMissingInformation = $@"
-                    SELECT COUNT(*)
-                    FROM (
-                        SELECT DISTINCT ""VolumeID""
-                        FROM (
-                            {missingBlockInfo}
-                            UNION {missingBlocklistVolumes}
+                    SELECT
+                        (
+                            SELECT COUNT(*)
+                            FROM (
+                                SELECT DISTINCT ""VolumeID""
+                                FROM (
+                                    {missingBlockInfo}
+                                    UNION {missingBlocklistVolumes}
+                                )
+                            )
                         )
-                    )
+                        + (
+                            SELECT COUNT(*)
+                            FROM ({missingBlocklistEntries})
+                        )
                 ";
 
             if (passNo == 0)
@@ -1658,6 +1736,68 @@ namespace Duplicati.Library.Main.Database.Local
 
         }
 
+        /// <summary>
+        /// Lists the blocklist hashes recorded for the blocksets, with the length of the blockset each belongs to.
+        /// </summary>
+        /// <param name="token">A cancellation token to observe while waiting for the task to complete.</param>
+        /// <returns>The blockset ID, the index of the blocklist in the blockset, the blocklist hash and the blockset length.</returns>
+        public async IAsyncEnumerable<(long BlocksetID, long Index, string Hash, long Length)> GetBlocklistHashesWithLengthAsync([EnumeratorCancellation] CancellationToken token)
+        {
+            await using var cmd = m_connection.CreateCommand(@"
+                SELECT
+                    ""BH"".""BlocksetID"",
+                    ""BH"".""Index"",
+                    ""BH"".""Hash"",
+                    ""BS"".""Length""
+                FROM ""BlocklistHash"" ""BH""
+                JOIN ""Blockset"" ""BS""
+                    ON ""BS"".""ID"" = ""BH"".""BlocksetID""
+            ")
+                .SetTransaction(m_rtr);
+
+            await using var reader = await cmd.ExecuteReaderAsync(writeLog: false, token).ConfigureAwait(false);
+            while (await reader.ReadAsync(token).ConfigureAwait(false))
+                yield return (
+                    reader.ConvertValueToInt64(0),
+                    reader.ConvertValueToInt64(1),
+                    reader.ConvertValueToString(2) ?? "",
+                    reader.ConvertValueToInt64(3)
+                );
+        }
+
+        /// <summary>
+        /// Lists the blocksets that consist of a single block, as recorded with <see cref="AddSmallBlocksetLinkAsync"/>.
+        /// </summary>
+        /// <param name="blocksize">The size of a full block; larger blocksets are not single-block blocksets.</param>
+        /// <param name="token">A cancellation token to observe while waiting for the task to complete.</param>
+        /// <returns>The blockset ID, and the hash and size of its only block.</returns>
+        public async IAsyncEnumerable<(long BlocksetID, string BlockHash, long BlockSize)> GetSmallBlocksetLinksAsync(long blocksize, [EnumeratorCancellation] CancellationToken token)
+        {
+            await using var cmd = m_connection.CreateCommand($@"
+                SELECT
+                    ""BS"".""ID"",
+                    COALESCE(""TS"".""BlockHash"", ""TS"".""FileHash""),
+                    ""TS"".""BlockSize""
+                FROM ""{m_tempsmalllist}"" ""TS""
+                JOIN ""Blockset"" ""BS""
+                    ON (
+                        ""BS"".""FullHash"" = ""TS"".""FileHash""
+                        AND ""BS"".""Length"" = ""TS"".""BlockSize""
+                        AND ""BS"".""Length"" <= @Blocksize
+                    )
+            ")
+                .SetTransaction(m_rtr)
+                .SetParameterValue("@Blocksize", blocksize);
+
+            await using var reader = await cmd.ExecuteReaderAsync(writeLog: false, token).ConfigureAwait(false);
+            while (await reader.ReadAsync(token).ConfigureAwait(false))
+                yield return (
+                    reader.ConvertValueToInt64(0),
+                    reader.ConvertValueToString(1) ?? "",
+                    reader.ConvertValueToInt64(2)
+                );
+        }
+
         public async override ValueTask DisposeAsync()
         {
             await using (var cmd = m_connection.CreateCommand(m_rtr))
@@ -1675,6 +1815,21 @@ namespace Duplicati.Library.Main.Database.Local
                     finally
                     {
                         m_tempblocklist = null!;
+                    }
+
+                if (m_temppendingblocklist != null)
+                    try
+                    {
+                        await cmd.ExecuteNonQueryAsync(@$"DROP TABLE IF EXISTS ""{m_temppendingblocklist}""", default)
+                            .ConfigureAwait(false);
+                    }
+                    catch (Exception ex)
+                    {
+                        Logging.Log.WriteWarningMessage(LOGTAG, "FailedToDropTempPendingBlocklist", ex, "Failed to drop temporary pending blocklist table {0}", m_temppendingblocklist);
+                    }
+                    finally
+                    {
+                        m_temppendingblocklist = null!;
                     }
 
                 if (m_tempsmalllist != null)

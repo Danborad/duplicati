@@ -34,6 +34,7 @@ using Duplicati.WebserverCore.Abstractions;
 using Duplicati.WebserverCore.Dto.V2;
 using Duplicati.WebserverCore.Exceptions;
 using Duplicati.WebserverCore.Extensions;
+using Duplicati.WebserverCore.Mcp;
 using Duplicati.WebserverCore.Middlewares;
 using Duplicati.WebserverCore.Services;
 using Microsoft.AspNetCore.Authentication;
@@ -60,6 +61,10 @@ public class DuplicatiWebserver
     /// The name of the CORS policy
     /// </summary>
     public const string CorsPolicyName = "CustomCorsPolicy";
+    /// <summary>
+    /// The name of the authentication scheme that accepts the credentials of the API
+    /// </summary>
+    public const string CombinedSchemeName = "CombinedScheme";
 
     /// <summary>
     /// The configuration for the server
@@ -111,7 +116,7 @@ public class DuplicatiWebserver
     public static ICommandLineArgument[] ServerOnlyOptions =>
     [
         new CommandLineArgument(
-            "store-task-config",
+            Server.Runner.STORE_TASK_CONFIG_OPTION,
             CommandLineArgument.ArgumentType.Enumeration,
             Server.Strings.Program.StoretaskconfigShort,
             Server.Strings.Program.StoretaskconfigLong,
@@ -123,6 +128,35 @@ public class DuplicatiWebserver
             CommandLineArgument.ArgumentType.Boolean,
             Server.Strings.Program.UsefilewatcherShort,
             Server.Strings.Program.UsefilewatcherLong,
+            "false"),
+        new CommandLineArgument(
+            Server.Scheduler.DISABLE_ON_BATTERY_OPTION,
+            CommandLineArgument.ArgumentType.Boolean,
+            Server.Strings.Program.DisableOnBatteryShort,
+            Server.Strings.Program.DisableOnBatteryLong,
+            "false"),
+        new CommandLineArgument(
+            Server.Scheduler.MIN_TIME_BETWEEN_SCHEDULED_RUNS_OPTION,
+            CommandLineArgument.ArgumentType.Timespan,
+            Server.Strings.Program.MinTimeBetweenScheduledRunsShort,
+            Server.Strings.Program.MinTimeBetweenScheduledRunsLong),
+        new CommandLineArgument(
+            Server.Scheduler.RUN_SKIPPED_ON_AC_POWER_OPTION,
+            CommandLineArgument.ArgumentType.Boolean,
+            Server.Strings.Program.RunSkippedOnAcPowerShort,
+            Server.Strings.Program.RunSkippedOnAcPowerLong,
+            "false"),
+        new CommandLineArgument(
+            Server.Scheduler.SKIP_MISSED_SCHEDULED_BACKUPS_OPTION,
+            CommandLineArgument.ArgumentType.Boolean,
+            Server.Strings.Program.SkipMissedScheduledBackupsShort,
+            Server.Strings.Program.SkipMissedScheduledBackupsLong,
+            "false"),
+        new CommandLineArgument(
+            Server.Scheduler.RUN_WHEN_DESTINATION_CONNECTED_OPTION,
+            CommandLineArgument.ArgumentType.Boolean,
+            Server.Strings.Program.RunWhenDestinationConnectedShort,
+            Server.Strings.Program.RunWhenDestinationConnectedLong,
             "false")
     ];
 
@@ -252,9 +286,10 @@ public class DuplicatiWebserver
             .AddTransient(sp => sp.GetRequiredService<IJWTConfigProvider>().Current)
             .AddSingleton(new PreAuthTokenConfig(settings.PreAuthTokens))
             .AddAuthorization()
-            .AddAuthentication(options => { options.DefaultScheme = "CombinedScheme"; })
+            .AddAuthentication(options => { options.DefaultScheme = CombinedSchemeName; })
             .AddScheme<AuthenticationSchemeOptions, PreAuthTokenHandler>(PreAuthTokenHandler.SchemeName, null)
-            .AddPolicyScheme("CombinedScheme", $"JWT or {PreAuthTokenHandler.SchemeName}", options =>
+            .AddScheme<AuthenticationSchemeOptions, McpTokenHandler>(McpTokenHandler.SchemeName, null)
+            .AddPolicyScheme(CombinedSchemeName, $"JWT or {PreAuthTokenHandler.SchemeName}", options =>
             {
                 options.ForwardDefaultSelector = context =>
                 {
@@ -309,6 +344,7 @@ public class DuplicatiWebserver
         builder.Services.AddHealthChecks()
             .AddCheck("Basic", () => HealthCheckResult.Healthy("Service is running"));
 
+        builder.Services.AddDuplicatiMcp();
         builder.Services.AddDuplicati(connection, logWriteHandler, applicationSettings, settings.ChangeTracking);
 
         // Prevent logs from spamming the console, but allow enabling for debugging
@@ -319,6 +355,7 @@ public class DuplicatiWebserver
                 .AddFilter("Microsoft.AspNetCore.DataProtection.KeyManagement.XmlKeyManager", LogLevel.Error)
                 .AddFilter("System", LogLevel.Warning)
                 .AddFilter("Duplicati", LogLevel.Warning)
+                .AddFilter("ModelContextProtocol", LogLevel.Warning)
                 .AddFilter("Microsoft.AspNetCore.Diagnostics", LogLevel.None);
 
             // The event log of Windows has a filter rule of its own, which takes precedence
@@ -356,6 +393,7 @@ public class DuplicatiWebserver
         if (useCors)
             app.UseCors(CorsPolicyName);
 
+        app.UseDuplicatiMcpAccessControl();
         app.UseAuthentication();
         app.UseAuthorization();
 
@@ -508,6 +546,7 @@ public class DuplicatiWebserver
     public Task StartAsync()
     {
         App.MapHealthChecks("/health");
+        App.MapDuplicatiMcp();
         App.AddEndpoints(CorsEnabled)
             .UseNotifications("/notifications");
 

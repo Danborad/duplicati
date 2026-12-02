@@ -43,9 +43,11 @@ async function clickThreeDotMenu(page: Page, action: string) {
     })
     .click();
 
+  // The menu opens as a dialog titled with the backup name.
   // Match the name exactly: "Delete" would also match "Delete versions"
-  await backupElement
-    .locator("div.options")
+  await page
+    .getByRole("dialog")
+    .filter({ has: page.getByRole("heading", { name: BACKUP_NAME }) })
     .getByRole("button", { name: action, exact: true })
     .click();
 }
@@ -94,10 +96,11 @@ async function createBackup(page: Page) {
   await page.locator("h2").filter({ hasText: "My backups" }).waitFor();
 
   await page.click("text=Add backup");
-  await page.locator("button").filter({ hasText: "Add a new backup" }).click();
-  await page.fill("[formcontrolname='name']", BACKUP_NAME);
-  await page.fill("[formcontrolname='password']", PASSWORD);
-  await page.fill("[formcontrolname='repeatPassword']", PASSWORD);
+  // ngclient 0.0.250 shows this as a link (duplicati/ngclient#709)
+  await page.getByRole("link", { name: "Add a new backup" }).click();
+  await page.fill("#backupName", BACKUP_NAME);
+  await page.fill("#password", PASSWORD);
+  await page.fill("#repeatPassword", PASSWORD);
   await page.locator("button").filter({ hasText: "Continue" }).click();
 
   // Source data page (comes before Destination)
@@ -329,7 +332,10 @@ async function restoreFromConfigFile(page: Page) {
     downloadPath,
   );
 
-  await page.fill("[formcontrolname='passphrase']", CONFIG_FILE_PASSWORD);
+  await page.fill(
+    "app-restore-from-config input[type='password']",
+    CONFIG_FILE_PASSWORD,
+  );
 
   await page
     .locator("app-restore-from-config")
@@ -365,7 +371,10 @@ test("backup and restore flow", async ({ page }) => {
     fullPage: true,
   });
 
-  await page.fill("[formcontrolname='pass']", WEBSERVICE_PASSWORD);
+  await page.fill(
+    "input[autocomplete='current-password']",
+    WEBSERVICE_PASSWORD,
+  );
 
   await page.locator("button").filter({ hasText: "Login" }).click();
 

@@ -53,7 +53,7 @@ using ServerProgram = Duplicati.Server.Program;
 namespace Duplicati.UnitTest;
 
 [NonParallelizable]
-public class ServerApiIntegrationTests : BasicSetupHelper
+public partial class ServerApiIntegrationTests : BasicSetupHelper
 {
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
@@ -61,6 +61,26 @@ public class ServerApiIntegrationTests : BasicSetupHelper
         PropertyNameCaseInsensitive = true,
         Converters = { new JsonStringEnumConverter() }
     };
+
+    [Test]
+    [Category("Integration")]
+    public async Task SavingAJobWithAnEmptyTargetIsABadRequest_Async()
+    {
+        const string passphrase = "integration-passphrase";
+        var name = $"Missing target backup {Guid.NewGuid():N}";
+
+        await WithAuthenticatedServerAsync(async httpClient =>
+        {
+            var backupId = await CreateBackupAsync(httpClient, passphrase, name).ConfigureAwait(false);
+
+            var body = new { Backup = new { Name = name, TargetURL = "", Sources = new[] { this.DATAFOLDER }, Settings = new[] { new { Name = "passphrase", Value = passphrase } } } };
+            var response = await httpClient.PutAsJsonAsync($"/api/v1/backup/{backupId}", body, JsonOptions).ConfigureAwait(false);
+            var content = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
+
+            Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.BadRequest), content);
+            Assert.That(content, Does.Contain("Missing a target"));
+        }).ConfigureAwait(false);
+    }
 
     [Test]
     [Category("Integration")]
@@ -233,6 +253,285 @@ public class ServerApiIntegrationTests : BasicSetupHelper
 
             var importedBackup = await AssertBackupListedAsync(httpClient, result.Id!).ConfigureAwait(false);
             Assert.That(importedBackup.IsUnencryptedOrPassphraseStored, Is.True, "Imported backup should be ready to run without prompting for a passphrase");
+        }).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// A temporary backup, as made for a direct restore, is listed with its passwords masked
+    /// until it is deleted, so a client can offer to return to it
+    /// </summary>
+    [Test]
+    [Category("Integration")]
+    public async Task TemporaryBackupsAreListedUntilDeleted_Async()
+    {
+        await WithAuthenticatedServerAsync(async httpClient =>
+        {
+            Assert.That(await GetApiExtensionsAsync(httpClient).ConfigureAwait(false), Does.Contain(SystemInfoProvider.TemporaryBackupListExtension));
+
+            var permanentId = await CreateBackupAsync(httpClient, "integration-passphrase").ConfigureAwait(false);
+
+            var secret = $"secret{Guid.NewGuid():N}";
+            var request = new BackupAndScheduleInputDto
+            {
+                Backup = new BackupAndScheduleInputDto.BackupInputDto
+                {
+                    Name = "Direct restore draft",
+                    TargetURL = BuildFileBackendUrl(this.TARGETFOLDER) + "?auth-password=" + secret,
+                }
+            };
+            var created = await httpClient.PostAsJsonAsync("/api/v1/backups?temporary=true", request, JsonOptions).ConfigureAwait(false);
+            created.EnsureSuccessStatusCode();
+            var temporaryId = (await created.Content.ReadFromJsonAsync<CreateBackupDto>(JsonOptions).ConfigureAwait(false))?.ID
+                ?? throw new InvalidOperationException("Temporary backup creation did not return an ID");
+
+            var listed = await httpClient.GetFromJsonAsync<TemporaryBackupDto[]>("/api/v1/backups/temporary", JsonOptions).ConfigureAwait(false);
+            Assert.That(listed!.Select(x => x.ID), Does.Contain(temporaryId).And.Not.Contain(permanentId));
+            var entry = listed!.Single(x => x.ID == temporaryId);
+            Assert.That(entry.Name, Is.EqualTo("Direct restore draft"));
+            Assert.That(entry.TargetURL, Does.StartWith("file://").And.Contain("auth-password=").And.Not.Contain(secret));
+
+            var deleted = await httpClient.DeleteAsync($"/api/v1/backup/{temporaryId}").ConfigureAwait(false);
+            deleted.EnsureSuccessStatusCode();
+            var deleteTask = await deleted.Content.ReadFromJsonAsync<DeleteBackupOutputDto>(JsonOptions).ConfigureAwait(false);
+            await WaitForTaskCompletionAsync(httpClient, deleteTask?.ID ?? throw new InvalidOperationException("Delete did not start a task")).ConfigureAwait(false);
+
+            listed = await httpClient.GetFromJsonAsync<TemporaryBackupDto[]>("/api/v1/backups/temporary", JsonOptions).ConfigureAwait(false);
+            Assert.That(listed!.Select(x => x.ID), Does.Not.Contain(temporaryId));
+        }).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// The response to creating a job says whether the job is temporary,
+    /// both for a new job and for the copy of a saved job.
+    /// </summary>
+    [Test]
+    [Category("Integration")]
+    public async Task TheCreatedJobIsReportedAsTemporaryOnlyWhenItIs_Async()
+    {
+        await WithAuthenticatedServerAsync(async httpClient =>
+        {
+            async Task<CreateBackupDto> ReadAsync(HttpResponseMessage response)
+            {
+                response.EnsureSuccessStatusCode();
+                return await response.Content.ReadFromJsonAsync<CreateBackupDto>(JsonOptions).ConfigureAwait(false)
+                    ?? throw new InvalidOperationException("The response was empty");
+            }
+
+            BackupAndScheduleInputDto NewJob() => new()
+            {
+                Backup = new BackupAndScheduleInputDto.BackupInputDto
+                {
+                    Name = $"Temporary flag {Guid.NewGuid():N}",
+                    Description = "Integration test backup",
+                    TargetURL = BuildFileBackendUrl(this.TARGETFOLDER),
+                    Sources = new[] { this.DATAFOLDER },
+                    Settings = new[] { new BackupAndScheduleInputDto.SettingInputDto { Name = "passphrase", Value = "integration-passphrase" } },
+                    Filters = Array.Empty<BackupAndScheduleInputDto.FilterInputDto>(),
+                    Metadata = new Dictionary<string, string>()
+                }
+            };
+
+            Directory.CreateDirectory(this.TARGETFOLDER);
+            var permanent = await ReadAsync(await httpClient.PostAsJsonAsync("/api/v1/backups", NewJob(), JsonOptions).ConfigureAwait(false)).ConfigureAwait(false);
+            Assert.That(permanent.Temporary, Is.False, "A saved job is not temporary");
+
+            var temporary = await ReadAsync(await httpClient.PostAsJsonAsync("/api/v1/backups?temporary=true", NewJob(), JsonOptions).ConfigureAwait(false)).ConfigureAwait(false);
+            Assert.That(temporary.Temporary, Is.True, "A job created with temporary=true is temporary");
+
+            var copy = await ReadAsync(await httpClient.PostAsync($"/api/v1/backup/{permanent.ID}/copytotemp", null).ConfigureAwait(false)).ConfigureAwait(false);
+            Assert.That(copy.Temporary, Is.True, "The copy of a saved job is temporary");
+
+            var listed = await httpClient.GetFromJsonAsync<TemporaryBackupDto[]>("/api/v1/backups/temporary", JsonOptions).ConfigureAwait(false);
+            Assert.That(listed!.Select(x => x.ID), Does.Contain(temporary.ID).And.Contain(copy.ID).And.Not.Contain(permanent.ID));
+
+            foreach (var id in new[] { temporary.ID, copy.ID })
+            {
+                var deleted = await httpClient.DeleteAsync($"/api/v1/backup/{id}").ConfigureAwait(false);
+                deleted.EnsureSuccessStatusCode();
+                var deleteTask = await deleted.Content.ReadFromJsonAsync<DeleteBackupOutputDto>(JsonOptions).ConfigureAwait(false);
+                await WaitForTaskCompletionAsync(httpClient, deleteTask?.ID ?? throw new InvalidOperationException("Delete did not start a task")).ConfigureAwait(false);
+            }
+        }).ConfigureAwait(false);
+    }
+
+    [Test]
+    [Category("Integration")]
+    [TestCase(true)]
+    [TestCase(false)]
+    public async Task ImportExpandsEnvironmentVariablesWhenAsked_Async(bool expand)
+    {
+        var variable = "DUPLICATI_TEST_IMPORT_" + Guid.NewGuid().ToString("N");
+        var value = Path.Combine(BASEFOLDER, "expanded");
+        var token = $"%{variable}%";
+        var undefined = "%DUPLICATI_TEST_UNDEFINED_VARIABLE%";
+        string Expected(string template) => expand ? template.Replace(token, value) : template;
+
+        Environment.SetEnvironmentVariable(variable, value);
+        try
+        {
+            await WithAuthenticatedServerAsync(async httpClient =>
+            {
+                var backupId = await CreateBackupAsync(httpClient, "integration-passphrase").ConfigureAwait(false);
+
+                // A template made by editing an exported configuration
+                var config = System.Text.Json.Nodes.JsonNode.Parse(await ExportConfigurationAsync(httpClient, backupId).ConfigureAwait(false))!;
+                var backup = config["Backup"]!;
+                var name = $"Template {token}";
+                var description = $"Made for {token} on {undefined}";
+                var targetUrl = $"file://{token}{Path.DirectorySeparatorChar}target";
+                var source = $"{token}{Path.DirectorySeparatorChar}data{Path.DirectorySeparatorChar}";
+                var scriptPath = $"{token}{Path.DirectorySeparatorChar}before.cmd";
+                var filter = $"{token}{Path.DirectorySeparatorChar}skip{Path.DirectorySeparatorChar}";
+                backup["Name"] = name;
+                backup["Description"] = description;
+                backup["TargetURL"] = targetUrl;
+                backup["Sources"] = new System.Text.Json.Nodes.JsonArray(source, undefined);
+                backup["Settings"]!.AsArray().Add(new System.Text.Json.Nodes.JsonObject { ["Name"] = "run-script-before", ["Value"] = scriptPath, ["Filter"] = "" });
+                backup["Filters"] = new System.Text.Json.Nodes.JsonArray(new System.Text.Json.Nodes.JsonObject { ["Order"] = 0, ["Include"] = false, ["Expression"] = filter });
+
+                // Sent as plain JSON, the way ServerUtil and the UI send it
+                var response = await httpClient.PostAsJsonAsync("/api/v1/backups/import", new
+                {
+                    config = Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(config.ToJsonString())),
+                    import_metadata = true,
+                    direct = true,
+                    expand_env_vars = expand
+                }, JsonOptions).ConfigureAwait(false);
+                response.EnsureSuccessStatusCode();
+                var result = await response.Content.ReadFromJsonAsync<ImportBackupOutputDto>(JsonOptions).ConfigureAwait(false)
+                             ?? throw new InvalidOperationException("Import response was empty");
+
+                var getResponse = await httpClient.GetAsync($"/api/v1/backup/{result.Id}").ConfigureAwait(false);
+                getResponse.EnsureSuccessStatusCode();
+                var imported = (await getResponse.Content.ReadFromJsonAsync<BackupGet.GetBackupResultDto>(JsonOptions).ConfigureAwait(false)
+                                ?? throw new InvalidOperationException("Backup get response was empty")).Backup;
+
+                Assert.That(imported.Name, Is.EqualTo(Expected(name)));
+                Assert.That(imported.Description, Is.EqualTo(Expected(description)), "An undefined variable is left as it is");
+                Assert.That(imported.TargetURL, Is.EqualTo(Expected(targetUrl)));
+                Assert.That(imported.Sources, Is.EqualTo(new[] { Expected(source), undefined }));
+                Assert.That(imported.Settings!.Single(x => x.Name == "run-script-before").Value, Is.EqualTo(Expected(scriptPath)));
+                Assert.That(imported.Filters!.Single().Expression, Is.EqualTo(Expected(filter)));
+            }).ConfigureAwait(false);
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable(variable, null);
+        }
+    }
+
+    [Test]
+    [Category("Integration")]
+    public async Task ExportKeepsGlobalOptionsApartAndImportDecides_Async()
+    {
+        await WithAuthenticatedServerAsync(async httpClient =>
+        {
+            Assert.That(await GetApiExtensionsAsync(httpClient).ConfigureAwait(false), Does.Contain(SystemInfoProvider.ExportGlobalSettingsExtension));
+
+            var globals = new Dictionary<string, string>
+            {
+                ["--send-mail-to"] = "global@example.com",
+                ["--send-mail-password"] = "global-mail-secret",
+                ["--blocksize"] = "1mb"
+            };
+            (await httpClient.PatchAsJsonAsync("/api/v1/serversettings", globals).ConfigureAwait(false)).EnsureSuccessStatusCode();
+
+            var backupId = await CreateBackupAsync(httpClient, "integration-passphrase").ConfigureAwait(false);
+
+            // The export writes PascalCase names; the import response may use camelCase
+            static JsonElement Property(JsonElement element, string name)
+                => element.EnumerateObject().First(x => string.Equals(x.Name, name, StringComparison.OrdinalIgnoreCase)).Value;
+
+            static Dictionary<string, string?> ToDictionary(JsonElement settings)
+                => settings.EnumerateArray().ToDictionary(x => Property(x, "Name").GetString()!, x => Property(x, "Value").GetString());
+
+            // Export: the global options are in their own field, never in the backup's settings
+            var withoutPasswords = await ExportConfigurationAsync(httpClient, backupId, exportPasswords: false).ConfigureAwait(false);
+            using (var document = JsonDocument.Parse(withoutPasswords))
+            {
+                var exportedGlobals = ToDictionary(document.RootElement.GetProperty("GlobalSettings"));
+                Assert.That(exportedGlobals.GetValueOrDefault("--send-mail-to"), Is.EqualTo("global@example.com"), "A global option should always be exported");
+                Assert.That(exportedGlobals.GetValueOrDefault("--blocksize"), Is.EqualTo("1mb"), "A global option the backup also sets should be exported as it is");
+                Assert.That(exportedGlobals.ContainsKey("--send-mail-password"), Is.False, "A global password must be removed when passwords are not exported");
+
+                var backupSettings = ToDictionary(document.RootElement.GetProperty("Backup").GetProperty("Settings"));
+                Assert.That(backupSettings.Keys.Where(x => x.StartsWith("--send-mail-", StringComparison.Ordinal)), Is.Empty, "The global options should not be mixed into the backup's settings");
+            }
+
+            var withPasswords = await ExportConfigurationAsync(httpClient, backupId, exportPasswords: true).ConfigureAwait(false);
+            using (var document = JsonDocument.Parse(withPasswords))
+                Assert.That(ToDictionary(document.RootElement.GetProperty("GlobalSettings")).GetValueOrDefault("--send-mail-password"), Is.EqualTo("global-mail-secret"), "A global password should be exported when passwords are exported");
+
+            async Task<Dictionary<string, string?>> ImportedSettingsAsync(string? globalOptions)
+            {
+                var importedId = await ImportConfigurationAsync(httpClient, withPasswords, globalOptions).ConfigureAwait(false);
+                var stored = await httpClient.GetFromJsonAsync<BackupGet.GetBackupResultDto>($"/api/v1/backup/{importedId}", JsonOptions).ConfigureAwait(false)
+                             ?? throw new InvalidOperationException("Backup get response was empty");
+                return stored.Backup.Settings!.ToDictionary(x => x.Name, x => (string?)x.Value);
+            }
+
+            async Task<Dictionary<string, string>> ServerGlobalsAsync()
+                => await httpClient.GetFromJsonAsync<Dictionary<string, string>>("/api/v1/serversettings", JsonOptions).ConfigureAwait(false)
+                   ?? throw new InvalidOperationException("Server settings response was empty");
+
+            // Import, the default: the global options are ignored
+            var ignored = await ImportedSettingsAsync(null).ConfigureAwait(false);
+            Assert.That(ignored.Keys.Where(x => x.StartsWith("--send-mail-", StringComparison.Ordinal)), Is.Empty, "By default the global options should not be imported into the backup");
+
+            // Import with merge: the options the backup does not set are added to it
+            var merged = await ImportedSettingsAsync("merge").ConfigureAwait(false);
+            Assert.That(merged.GetValueOrDefault("--send-mail-to"), Is.EqualTo("global@example.com"), "A merged global option should be in the backup");
+            Assert.That(merged.ContainsKey("--send-mail-password"), Is.True, "A merged global password should be in the backup (the API shows it masked)");
+            Assert.That(merged.ContainsKey("--blocksize"), Is.False, "A global option the backup sets itself should not be added");
+            Assert.That(merged.GetValueOrDefault("blocksize"), Is.EqualTo("50kb"), "The backup's own value should win, as it does when the backup runs");
+
+            // Import with apply: the options become global options of this server
+            (await httpClient.PatchAsJsonAsync("/api/v1/serversettings", new Dictionary<string, string?> { ["--send-mail-to"] = "changed@example.com", ["--send-mail-password"] = null, ["--keep-time"] = "1M" }).ConfigureAwait(false)).EnsureSuccessStatusCode();
+            var applied = await ImportedSettingsAsync("apply").ConfigureAwait(false);
+            Assert.That(applied.Keys.Where(x => x.StartsWith("--send-mail-", StringComparison.Ordinal)), Is.Empty, "Applied global options should not be put into the backup");
+            var serverGlobals = await ServerGlobalsAsync().ConfigureAwait(false);
+            Assert.That(serverGlobals.GetValueOrDefault("--send-mail-to"), Is.EqualTo("global@example.com"), "An applied option should replace the server's value");
+            Assert.That(serverGlobals.ContainsKey("--send-mail-password"), Is.True, "An applied option the server did not have should be added");
+            Assert.That(serverGlobals.GetValueOrDefault("--keep-time"), Is.EqualTo("1M"), "A global option that is not in the file should be kept");
+
+            // Apply needs a direct import, and an unknown value is rejected
+            foreach (var (direct, value) in new[] { (false, "apply"), (true, "everything") })
+            {
+                var response = await httpClient.PostAsJsonAsync("/api/v1/backups/import", new ImportBackupInputDto(
+                    Convert.ToBase64String(withPasswords), cmdline: false, import_metadata: true, direct: direct, passphrase: null, temporary: false,
+                    replace_settings: null, global_options: value), JsonOptions).ConfigureAwait(false);
+                Assert.That(response.StatusCode, Is.EqualTo(System.Net.HttpStatusCode.BadRequest), $"global_options={value} with direct={direct} should be rejected");
+            }
+
+            // Not a direct import: the client gets the global options and decides itself
+            var preview = await httpClient.PostAsJsonAsync("/api/v1/backups/import", new ImportBackupInputDto(
+                Convert.ToBase64String(withPasswords), cmdline: false, import_metadata: true, direct: false, passphrase: null, temporary: false,
+                replace_settings: null), JsonOptions).ConfigureAwait(false);
+            preview.EnsureSuccessStatusCode();
+            var previewData = await preview.Content.ReadFromJsonAsync<JsonElement>(JsonOptions).ConfigureAwait(false);
+            var previewGlobals = Property(Property(previewData, "data"), "GlobalSettings");
+            Assert.That(ToDictionary(previewGlobals).GetValueOrDefault("--send-mail-to"), Is.EqualTo("global@example.com"), "The global options should be returned to the client");
+        }).ConfigureAwait(false);
+    }
+
+    [Test]
+    [Category("Integration")]
+    public async Task TaskTimesAreReportedInUtc_Async()
+    {
+        await WithAuthenticatedServerAsync(async httpClient =>
+        {
+            Directory.CreateDirectory(this.DATAFOLDER);
+            File.WriteAllText(Path.Combine(this.DATAFOLDER, "utc.txt"), "utc");
+            var backupId = await CreateBackupAsync(httpClient, "integration-passphrase").ConfigureAwait(false);
+            var task = await RunTaskAndWaitAsync(httpClient, $"/api/v1/backup/{backupId}/run").ConfigureAwait(false);
+
+            using var state = JsonDocument.Parse(await httpClient.GetStringAsync($"/api/v1/task/{task.ID}").ConfigureAwait(false));
+            string Time(string name)
+                => state.RootElement.EnumerateObject().First(x => string.Equals(x.Name, name, StringComparison.OrdinalIgnoreCase)).Value.GetString()!;
+
+            // A UTC time is written with a Z; a local time is written with its offset, even on a server that runs in UTC
+            Assert.That(Time("TaskStarted"), Does.EndWith("Z"), "The start time should be in UTC");
+            Assert.That(Time("TaskFinished"), Does.EndWith("Z"), "The finish time should be in UTC, like the start time");
         }).ConfigureAwait(false);
     }
 
@@ -578,6 +877,265 @@ public class ServerApiIntegrationTests : BasicSetupHelper
 
     [Test]
     [Category("Integration")]
+    public async Task BackupRunsAfterAnotherBackupThroughTheApi_Async()
+    {
+        const string passphrase = "integration-passphrase";
+        var secondTarget = Path.Combine(this.TARGETFOLDER, "run-after-second");
+
+        // Built as dictionaries, so that a missing field is left out of the JSON,
+        // as with a client that does not know about the run-after fields
+        object BackupBody(string jobName, Dictionary<string, object?> extra)
+        {
+            var backup = new Dictionary<string, object?>
+            {
+                ["Name"] = jobName,
+                ["Description"] = "",
+                ["Tags"] = Array.Empty<string>(),
+                ["TargetURL"] = BuildFileBackendUrl(secondTarget),
+                ["Sources"] = new[] { this.DATAFOLDER },
+                ["Settings"] = new[] { new { Name = "passphrase", Value = passphrase, Filter = "" } },
+                ["Filters"] = Array.Empty<object>(),
+                ["Metadata"] = new Dictionary<string, string>()
+            };
+            foreach (var kvp in extra)
+                backup[kvp.Key] = kvp.Value;
+            return new { Backup = backup };
+        }
+
+        await WithAuthenticatedServerAsync(async httpClient =>
+        {
+            async Task<BackupDto> GetAsync(string id)
+            {
+                var listed = await AssertBackupListedAsync(httpClient, id).ConfigureAwait(false);
+                var single = await httpClient.GetFromJsonAsync<BackupGet.GetBackupResultDto>($"/api/v1/backup/{id}", JsonOptions).ConfigureAwait(false)
+                             ?? throw new InvalidOperationException("Backup get response was empty");
+                Assert.That(single.Backup.RunAfterBackupID, Is.EqualTo(listed.RunAfterBackupID), "List and single-backup GET should agree on the backup to run after");
+                Assert.That(single.Backup.RunAfterCondition, Is.EqualTo(listed.RunAfterCondition), "List and single-backup GET should agree on the run-after condition");
+                return listed;
+            }
+
+            Assert.That(await GetApiExtensionsAsync(httpClient).ConfigureAwait(false), Does.Contain(SystemInfoProvider.BackupRunAfterExtension),
+                "System info should advertise that a backup can run after another backup");
+
+            var firstId = await CreateBackupAsync(httpClient, passphrase, $"Run-after first {Guid.NewGuid():N}").ConfigureAwait(false);
+            Assert.That((await GetAsync(firstId).ConfigureAwait(false)).RunAfterBackupID, Is.Null, "A new backup should not run after another backup");
+
+            Directory.CreateDirectory(secondTarget);
+            var secondName = $"Run-after second {Guid.NewGuid():N}";
+            var createResponse = await httpClient.PostAsJsonAsync("/api/v1/backups", BackupBody(secondName, new() { ["RunAfterBackupID"] = firstId }), JsonOptions).ConfigureAwait(false);
+            createResponse.EnsureSuccessStatusCode();
+            var secondId = (await createResponse.Content.ReadFromJsonAsync<CreateBackupDto>(JsonOptions).ConfigureAwait(false))?.ID
+                           ?? throw new InvalidOperationException("No backup ID in the response");
+
+            var second = await GetAsync(secondId).ConfigureAwait(false);
+            Assert.That(second.RunAfterBackupID, Is.EqualTo(firstId));
+            Assert.That(second.RunAfterCondition, Is.EqualTo(Duplicati.Server.Serialization.RunAfterCondition.Success), "The condition should default to a successful run");
+
+            // A client that does not know about the fields must not remove the reference when it saves the backup
+            (await httpClient.PutAsJsonAsync($"/api/v1/backup/{secondId}", BackupBody(secondName, new()), JsonOptions).ConfigureAwait(false)).EnsureSuccessStatusCode();
+            Assert.That((await GetAsync(secondId).ConfigureAwait(false)).RunAfterBackupID, Is.EqualTo(firstId), "Saving without the field should keep the reference");
+
+            (await httpClient.PutAsJsonAsync($"/api/v1/backup/{secondId}", BackupBody(secondName, new() { ["RunAfterCondition"] = "Always" }), JsonOptions).ConfigureAwait(false)).EnsureSuccessStatusCode();
+            second = await GetAsync(secondId).ConfigureAwait(false);
+            Assert.That(second.RunAfterBackupID, Is.EqualTo(firstId), "Changing only the condition should keep the reference");
+            Assert.That(second.RunAfterCondition, Is.EqualTo(Duplicati.Server.Serialization.RunAfterCondition.Always));
+
+            // References that cannot work are rejected
+            var loop = await httpClient.PutAsJsonAsync($"/api/v1/backup/{firstId}", new { Backup = new Dictionary<string, object?> { ["RunAfterBackupID"] = secondId } }, JsonOptions).ConfigureAwait(false);
+            Assert.That(loop.IsSuccessStatusCode, Is.False, "Two backups that run after each other should be rejected");
+            var missing = await httpClient.PutAsJsonAsync($"/api/v1/backup/{secondId}", BackupBody(secondName, new() { ["RunAfterBackupID"] = "999999" }), JsonOptions).ConfigureAwait(false);
+            Assert.That(missing.IsSuccessStatusCode, Is.False, "Running after an unknown backup should be rejected");
+            Assert.That((await GetAsync(secondId).ConfigureAwait(false)).RunAfterBackupID, Is.EqualTo(firstId), "A rejected save should not change the reference");
+
+            // A backup ID has no meaning in an exported configuration
+            var importedId = await ImportConfigurationAsync(httpClient, await ExportConfigurationAsync(httpClient, secondId).ConfigureAwait(false)).ConfigureAwait(false);
+            Assert.That((await GetAsync(importedId).ConfigureAwait(false)).RunAfterBackupID, Is.Null, "Import should not bring a reference along");
+
+            // Running the first backup runs the second one after it
+            Assert.That((await GetAsync(secondId).ConfigureAwait(false)).Metadata?.ContainsKey("LastBackupFinished") ?? false, Is.False);
+            await RunTaskAndWaitAsync(httpClient, $"/api/v1/backup/{firstId}/run").ConfigureAwait(false);
+
+            var stopwatch = Stopwatch.StartNew();
+            while (!((await GetAsync(secondId).ConfigureAwait(false)).Metadata?.ContainsKey("LastBackupFinished") ?? false))
+            {
+                Assert.That(stopwatch.Elapsed, Is.LessThan(TimeSpan.FromMinutes(2)), "The second backup should run after the first one");
+                await Task.Delay(250).ConfigureAwait(false);
+            }
+            Assert.That((await GetAsync(importedId).ConfigureAwait(false)).Metadata?.ContainsKey("LastBackupFinished") ?? false, Is.False,
+                "A backup without a reference should not run");
+
+            // An explicit null removes the reference
+            (await httpClient.PutAsJsonAsync($"/api/v1/backup/{secondId}", BackupBody(secondName, new() { ["RunAfterBackupID"] = null }), JsonOptions).ConfigureAwait(false)).EnsureSuccessStatusCode();
+            Assert.That((await GetAsync(secondId).ConfigureAwait(false)).RunAfterBackupID, Is.Null, "Saving a null reference should remove it");
+
+            // Deleting a backup keeps the backups that ran after it
+            (await httpClient.PutAsJsonAsync($"/api/v1/backup/{secondId}", BackupBody(secondName, new() { ["RunAfterBackupID"] = firstId }), JsonOptions).ConfigureAwait(false)).EnsureSuccessStatusCode();
+            (await httpClient.DeleteAsync($"/api/v1/backup/{firstId}").ConfigureAwait(false)).EnsureSuccessStatusCode();
+            stopwatch.Restart();
+            while ((await GetBackupsAsync(httpClient).ConfigureAwait(false)).Any(x => x.Backup.ID == firstId))
+            {
+                Assert.That(stopwatch.Elapsed, Is.LessThan(TimeSpan.FromMinutes(2)), "The first backup should be deleted");
+                await Task.Delay(250).ConfigureAwait(false);
+            }
+            Assert.That((await GetAsync(secondId).ConfigureAwait(false)).RunAfterBackupID, Is.Null, "Deleting a backup should remove the references to it");
+        }).ConfigureAwait(false);
+    }
+
+    [Test]
+    [Category("Integration")]
+    public async Task AFailedUpdateCheckIsReportedInTheStatus_Async()
+    {
+        await WithAuthenticatedServerAsync(async httpClient =>
+        {
+            Assert.That(await GetApiExtensionsAsync(httpClient).ConfigureAwait(false), Does.Contain(SystemInfoProvider.UpdateCheckErrorExtension),
+                "System info should advertise the update check error");
+
+            async Task<(string? Finished, string? Error)> GetResultAsync()
+            {
+                var state = await httpClient.GetFromJsonAsync<JsonElement>("/api/v1/serverstate", JsonOptions).ConfigureAwait(false);
+                string? Read(string name) => state.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.String ? value.GetString() : null;
+                return (state.GetProperty("UpdaterState").GetString() == "Waiting" ? Read("UpdateCheckFinished") : null, Read("UpdateCheckError"));
+            }
+
+            // A client tells that the check it started has finished by the finish time changing,
+            // as it can miss the checking state when the check is quick
+            async Task<string?> CheckAndWaitAsync()
+            {
+                var before = (await GetResultAsync().ConfigureAwait(false)).Finished;
+                (await httpClient.PostAsync("/api/v1/updates/check", null).ConfigureAwait(false)).EnsureSuccessStatusCode();
+                var stopwatch = Stopwatch.StartNew();
+                while (true)
+                {
+                    var (finished, error) = await GetResultAsync().ConfigureAwait(false);
+                    if (finished != null && finished != before)
+                        return error;
+                    Assert.That(stopwatch.Elapsed, Is.LessThan(TimeSpan.FromMinutes(1)), "The update check should finish");
+                    await Task.Delay(100).ConfigureAwait(false);
+                }
+            }
+
+            // The real check, pointed at a closed port so it fails without reaching the update server
+            var poller = (UpdatePollThread)ServerProgram.DuplicatiWebserver.Provider.GetService(typeof(UpdatePollThread))!;
+            var url = $"http://127.0.0.1:{GetFreeTcpPort()}/latest.manifest";
+            poller.CheckForUpdate = channel => (UpdaterManager.CheckForUpdate(channel, [url], out var error), error);
+
+            Assert.That((await CheckAndWaitAsync().ConfigureAwait(false)), Is.Not.Empty, "A check that reached no server should say why in the status");
+            Assert.That((await CheckAndWaitAsync().ConfigureAwait(false)), Is.Not.Empty, "A second failed check should be told apart from the first by its finish time");
+
+            // A check that is done clears the error, whether or not it found an update
+            poller.CheckForUpdate = _ => (null, null);
+            Assert.That((await CheckAndWaitAsync().ConfigureAwait(false)), Is.Null);
+        }).ConfigureAwait(false);
+    }
+
+    [Test]
+    [Category("Integration")]
+    public async Task QueueCompletionActionIsRefusedOnAnIdleServer_Async()
+    {
+        // Only the idle server is tested here: an accepted action would shut down the computer running the tests
+        await WithAuthenticatedServerAsync(async httpClient =>
+        {
+            async Task<string?> GetActionAsync()
+            {
+                var state = await httpClient.GetFromJsonAsync<JsonElement>("/api/v1/serverstate", JsonOptions).ConfigureAwait(false);
+                return state.TryGetProperty("QueueCompletionAction", out var action) ? action.GetString() : null;
+            }
+
+            Assert.That(await GetApiExtensionsAsync(httpClient).ConfigureAwait(false), Does.Contain(SystemInfoProvider.QueueCompletionActionExtension),
+                "System info should advertise the queue completion action");
+            Assert.That(await GetActionAsync().ConfigureAwait(false), Is.EqualTo("None"), "No action should be pending on a new server");
+
+            // Which actions are supported depends on the computer and the account running the tests
+            var capabilities = await httpClient.GetFromJsonAsync<JsonElement>("/api/v1/serverstate/queue-completion-action", JsonOptions).ConfigureAwait(false);
+            Assert.That(capabilities.GetProperty("PendingAction").GetString(), Is.EqualTo("None"));
+            Assert.That(capabilities.GetProperty("SupportedActions").EnumerateArray().Select(x => x.GetString()), Is.SubsetOf(new[] { "Shutdown", "Reboot" }),
+                "The script should not be offered when none is set");
+
+            // The script is set through the server settings, and is offered when the file exists.
+            // It is never chosen here, so it never runs.
+            var script = Path.Combine(this.DATAFOLDER, "post-queue-script");
+            Directory.CreateDirectory(this.DATAFOLDER);
+            File.WriteAllText(script, "");
+            (await httpClient.PatchAsJsonAsync("/api/v1/serversettings", new Dictionary<string, string> { [Duplicati.Server.Database.ServerSettings.CONST.POST_QUEUE_PROCESSING_SCRIPT] = script }, JsonOptions).ConfigureAwait(false)).EnsureSuccessStatusCode();
+
+            var settings = await httpClient.GetFromJsonAsync<Dictionary<string, string>>("/api/v1/serversettings", JsonOptions).ConfigureAwait(false);
+            Assert.That(settings?[Duplicati.Server.Database.ServerSettings.CONST.POST_QUEUE_PROCESSING_SCRIPT], Is.EqualTo(script));
+
+            capabilities = await httpClient.GetFromJsonAsync<JsonElement>("/api/v1/serverstate/queue-completion-action", JsonOptions).ConfigureAwait(false);
+            Assert.That(capabilities.GetProperty("SupportedActions").EnumerateArray().Select(x => x.GetString()), Does.Contain("RunScript"));
+
+            foreach (var action in new[] { "Shutdown", "Reboot", "RunScript" })
+            {
+                var refused = await httpClient.PostAsJsonAsync("/api/v1/serverstate/queue-completion-action", new { Action = action }, JsonOptions).ConfigureAwait(false);
+                Assert.That(refused.StatusCode, Is.EqualTo(HttpStatusCode.Conflict), $"{action} should be refused when nothing is running or queued");
+                Assert.That(await GetActionAsync().ConfigureAwait(false), Is.EqualTo("None"), "A refused action should not be pending");
+            }
+
+            (await httpClient.PostAsJsonAsync("/api/v1/serverstate/queue-completion-action", new { Action = "None" }, JsonOptions).ConfigureAwait(false)).EnsureSuccessStatusCode();
+
+            var invalid = await httpClient.PostAsJsonAsync("/api/v1/serverstate/queue-completion-action", new { Action = "Explode" }, JsonOptions).ConfigureAwait(false);
+            Assert.That(invalid.StatusCode, Is.EqualTo(HttpStatusCode.BadRequest), "An unknown action should be rejected");
+        }).ConfigureAwait(false);
+    }
+
+    [Test]
+    [Category("Integration")]
+    public async Task SavingASyncJobWithoutTheOperationTypeKeepsItASyncJob_Async()
+    {
+        var name = $"Sync job {Guid.NewGuid():N}";
+        Directory.CreateDirectory(this.TARGETFOLDER);
+
+        // Built as anonymous objects, so that a missing field is left out of the JSON,
+        // as with the web client that suppresses a warning (issue #7850)
+        object BackupBody(string jobName, string? operationType)
+        {
+            var backup = new Dictionary<string, object?>
+            {
+                ["Name"] = jobName,
+                ["Description"] = "",
+                ["Tags"] = Array.Empty<string>(),
+                ["TargetURL"] = BuildFileBackendUrl(this.TARGETFOLDER),
+                ["Sources"] = new[] { this.DATAFOLDER },
+                ["Settings"] = new[] { new { Name = "--no-encryption", Value = "true", Filter = "" } },
+                ["Filters"] = Array.Empty<object>(),
+                ["Metadata"] = new Dictionary<string, string>()
+            };
+            if (operationType != null)
+                backup["OperationType"] = operationType;
+            return new { Backup = backup };
+        }
+
+        await WithAuthenticatedServerAsync(async httpClient =>
+        {
+            async Task<Duplicati.Server.Serialization.OperationType> GetOperationTypeAsync(string id)
+            {
+                var single = await httpClient.GetFromJsonAsync<BackupGet.GetBackupResultDto>($"/api/v1/backup/{id}", JsonOptions).ConfigureAwait(false)
+                             ?? throw new InvalidOperationException("Backup get response was empty");
+                return single.Backup.OperationType;
+            }
+
+            var createResponse = await httpClient.PostAsJsonAsync("/api/v1/backups", BackupBody(name, "Sync"), JsonOptions).ConfigureAwait(false);
+            createResponse.EnsureSuccessStatusCode();
+            var id = (await createResponse.Content.ReadFromJsonAsync<CreateBackupDto>(JsonOptions).ConfigureAwait(false))?.ID
+                     ?? throw new InvalidOperationException("No backup ID in the response");
+            Assert.That(await GetOperationTypeAsync(id).ConfigureAwait(false), Is.EqualTo(Duplicati.Server.Serialization.OperationType.Sync));
+
+            (await httpClient.PutAsJsonAsync($"/api/v1/backup/{id}", BackupBody(name, null), JsonOptions).ConfigureAwait(false)).EnsureSuccessStatusCode();
+            Assert.That(await GetOperationTypeAsync(id).ConfigureAwait(false), Is.EqualTo(Duplicati.Server.Serialization.OperationType.Sync), "Saving without the operation type should keep the job a sync job");
+
+            (await httpClient.PutAsJsonAsync($"/api/v1/backup/{id}", BackupBody(name, "Backup"), JsonOptions).ConfigureAwait(false)).EnsureSuccessStatusCode();
+            Assert.That(await GetOperationTypeAsync(id).ConfigureAwait(false), Is.EqualTo(Duplicati.Server.Serialization.OperationType.Backup), "An operation type that is sent should still be applied");
+
+            var secondResponse = await httpClient.PostAsJsonAsync("/api/v1/backups", BackupBody(name + " 2", null), JsonOptions).ConfigureAwait(false);
+            secondResponse.EnsureSuccessStatusCode();
+            var secondId = (await secondResponse.Content.ReadFromJsonAsync<CreateBackupDto>(JsonOptions).ConfigureAwait(false))?.ID
+                           ?? throw new InvalidOperationException("No backup ID in the response");
+            Assert.That(await GetOperationTypeAsync(secondId).ConfigureAwait(false), Is.EqualTo(Duplicati.Server.Serialization.OperationType.Backup), "A new job without the operation type should be a backup job");
+        }).ConfigureAwait(false);
+    }
+
+    [Test]
+    [Category("Integration")]
     public async Task BackupEnableDisableExtensionCanBeHidden_Async()
     {
         await WithAuthenticatedServerAsync(async httpClient =>
@@ -587,6 +1145,98 @@ public class ServerApiIntegrationTests : BasicSetupHelper
                 "A disabled API extension should not be reported by system info");
             Assert.That(extensions, Is.Not.Empty, "Hiding one extension should keep the others");
         }, null, "127.0.0.1", [$"--webservice-disable-api-extensions={SystemInfoProvider.BackupEnableDisableExtension}"]).ConfigureAwait(false);
+    }
+
+    [Test]
+    [Category("Integration")]
+    public async Task NextScheduledRunCanBeSkippedThroughTheApi_Async()
+    {
+        var firstRun = DateTime.UtcNow.AddHours(1);
+        firstRun = new DateTime(firstRun.Ticks - firstRun.Ticks % TimeSpan.TicksPerSecond, DateTimeKind.Utc);
+
+        await WithAuthenticatedServerAsync(async httpClient =>
+        {
+            Assert.That(await GetApiExtensionsAsync(httpClient).ConfigureAwait(false), Does.Contain(SystemInfoProvider.SkipNextRunExtension),
+                "System info should advertise that the next scheduled run can be skipped");
+
+            BackupAndScheduleInputDto CreateRequest(string name, BackupAndScheduleInputDto.ScheduleInputDto? schedule) => new()
+            {
+                Backup = new BackupAndScheduleInputDto.BackupInputDto
+                {
+                    Name = name,
+                    Description = "Skip next run",
+                    TargetURL = BuildFileBackendUrl(this.TARGETFOLDER),
+                    Sources = new[] { this.DATAFOLDER },
+                    Settings = new[] { new BackupAndScheduleInputDto.SettingInputDto { Name = "passphrase", Value = "integration-passphrase" } },
+                    Filters = Array.Empty<BackupAndScheduleInputDto.FilterInputDto>(),
+                    Metadata = new Dictionary<string, string>()
+                },
+                Schedule = schedule
+            };
+
+            async Task<string> CreateAsync(BackupAndScheduleInputDto request)
+            {
+                var response = await httpClient.PostAsJsonAsync("/api/v1/backups", request, JsonOptions).ConfigureAwait(false);
+                response.EnsureSuccessStatusCode();
+                var result = await response.Content.ReadFromJsonAsync<CreateBackupDto>(JsonOptions).ConfigureAwait(false)
+                             ?? throw new InvalidOperationException("Backup creation response was empty");
+                return result.ID ?? throw new InvalidOperationException("Backup creation did not return an ID");
+            }
+
+            var scheduledId = await CreateAsync(CreateRequest($"Skip next run {Guid.NewGuid():N}",
+                new BackupAndScheduleInputDto.ScheduleInputDto { Time = firstRun, Repeat = "1D", Rule = "" })).ConfigureAwait(false);
+
+            var skip = await httpClient.PostAsync($"/api/v1/backup/{scheduledId}/skip-next-run", null).ConfigureAwait(false);
+            skip.EnsureSuccessStatusCode();
+            var skipped = await skip.Content.ReadFromJsonAsync<SkipNextRunOutputDto>(JsonOptions).ConfigureAwait(false)
+                          ?? throw new InvalidOperationException("Skip response was empty");
+            Assert.That(skipped.NextScheduledRun.ToUniversalTime(), Is.EqualTo(firstRun.AddDays(1)),
+                "Skipping should report the slot after the skipped run");
+
+            var getResponse = await httpClient.GetAsync($"/api/v1/backup/{scheduledId}").ConfigureAwait(false);
+            getResponse.EnsureSuccessStatusCode();
+            var stored = await getResponse.Content.ReadFromJsonAsync<BackupGet.GetBackupResultDto>(JsonOptions).ConfigureAwait(false)
+                         ?? throw new InvalidOperationException("Backup get response was empty");
+            Assert.That(stored.Schedule?.Time.ToUniversalTime(), Is.EqualTo(firstRun.AddDays(1)),
+                "The stored schedule should start from the slot after the skipped run");
+
+            var unscheduledId = await CreateAsync(CreateRequest($"Unscheduled {Guid.NewGuid():N}", null)).ConfigureAwait(false);
+            var unscheduled = await httpClient.PostAsync($"/api/v1/backup/{unscheduledId}/skip-next-run", null).ConfigureAwait(false);
+            Assert.That(unscheduled.StatusCode, Is.EqualTo(HttpStatusCode.BadRequest), "A backup without a schedule has no run to skip");
+
+            var missing = await httpClient.PostAsync("/api/v1/backup/999999/skip-next-run", null).ConfigureAwait(false);
+            Assert.That(missing.StatusCode, Is.EqualTo(HttpStatusCode.NotFound), "Skipping a run of an unknown backup should return 404");
+        }).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// The system information tells whether the server database is encrypted and where
+    /// preload settings are read from, so a user can check both in the UI (issue #6611)
+    /// </summary>
+    [TestCase(true)]
+    [TestCase(false)]
+    [Category("Integration")]
+    public async Task SystemInfoReportsDatabaseEncryptionAndPreloadPaths_Async(bool encryptDatabase)
+    {
+        string[] serverArgs = encryptDatabase
+            ? [$"--settings-encryption-key=key{Guid.NewGuid():N}", "--disable-db-encryption=false"]
+            : ["--disable-db-encryption=true"];
+
+        await WithAuthenticatedServerAsync(async httpClient =>
+        {
+            var systemInfo = await httpClient.GetFromJsonAsync<JsonElement>("/api/v1/systeminfo", JsonOptions).ConfigureAwait(false);
+
+            Assert.That(systemInfo.TryGetProperty("DatabaseFieldsEncrypted", out var encrypted), Is.True, "System information should tell whether the database is encrypted");
+            Assert.That(encrypted.GetBoolean(), Is.EqualTo(encryptDatabase));
+
+            Assert.That(systemInfo.TryGetProperty("PreloadSettingsPaths", out var paths), Is.True, "System information should list the preload settings paths");
+            var reported = paths.EnumerateArray()
+                .Select(x => (Path: x.GetProperty("Path").GetString(), Exists: x.GetProperty("Exists").GetBoolean()))
+                .ToArray();
+            var expected = PreloadSettingsLoader.GetPreloadSettingsPaths().Select(x => (Path: (string?)x.Path, x.Exists)).ToArray();
+            Assert.That(reported, Is.EqualTo(expected));
+            Assert.That(reported.Select(x => x.Path), Does.Contain(Path.Combine(Path.GetDirectoryName(typeof(PreloadSettingsLoader).Assembly.Location) ?? "", "preload.json")));
+        }, null, "127.0.0.1", serverArgs).ConfigureAwait(false);
     }
 
     private static async Task<string[]> GetApiExtensionsAsync(HttpClient httpClient)
@@ -721,6 +1371,40 @@ public class ServerApiIntegrationTests : BasicSetupHelper
                 .Any(entryPath => string.Equals(entryPath, expectedRoot, OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal));
 
             Assert.That(rootFound, Is.True, "list-folder root listing should include the original data folder");
+        }).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// A run-script-before script that exits with 1 stops the operation it runs for, and
+    /// that includes creating a bug report. The report is not made then, so there is no
+    /// file to register for download. Registering the missing path failed the task with
+    /// "NOT NULL constraint failed: TempFile.Path" (#4798).
+    /// </summary>
+    [Test]
+    [Category("Integration")]
+    public async Task BugReportStoppedByTheRunScriptDoesNotFail_Async()
+    {
+        File.WriteAllText(Path.Combine(this.DATAFOLDER, "sample.txt"), "Sample content");
+
+        var script = Path.Combine(this.DATAFOLDER, OperatingSystem.IsWindows() ? "stop.bat" : "stop.sh");
+        if (OperatingSystem.IsWindows())
+            File.WriteAllText(script, "@exit /b 1\r\n");
+        else
+        {
+            File.WriteAllText(script, "#!/bin/sh\nexit 1\n");
+            File.SetUnixFileMode(script, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        }
+
+        await WithAuthenticatedServerAsync(async httpClient =>
+        {
+            var backupId = await CreateBackupAsync(httpClient, "integration-passphrase",
+                extraSettings: [new BackupAndScheduleInputDto.SettingInputDto { Name = "--run-script-before", Value = script }]).ConfigureAwait(false);
+
+            await RunTaskAndWaitAsync(httpClient, $"/api/v1/backup/{backupId}/createreport").ConfigureAwait(false);
+
+            var notifications = await httpClient.GetFromJsonAsync<List<NotificationDto>>("/api/v1/notifications", JsonOptions).ConfigureAwait(false);
+            Assert.That(notifications!.Select(x => x.Title), Has.None.EqualTo("Bugreport ready"),
+                "A bug report that was not made must not be offered for download");
         }).ConfigureAwait(false);
     }
 
@@ -1027,6 +1711,60 @@ public class ServerApiIntegrationTests : BasicSetupHelper
     }
 
     /// <summary>
+    /// A script run by a restore of a job gets the sources of the job in DUPLICATI__BACKUP_SOURCES,
+    /// while DUPLICATI__LOCALPATH holds the paths being restored (#5212)
+    /// </summary>
+    [Test]
+    [Category("Integration")]
+    public async Task ScriptsSeeTheBackupSourcesOfTheJob_Async()
+    {
+        var backupPassphrase = "integration-passphrase";
+        File.WriteAllText(Path.Combine(this.DATAFOLDER, "sample.txt"), "Sample content");
+
+        // Outside the source folder, so the backup does not hold the script
+        var seen = Path.Combine(BASEFOLDER, $"backup-sources-{Guid.NewGuid():N}.txt");
+        string script;
+        if (OperatingSystem.IsWindows())
+        {
+            script = Path.Combine(BASEFOLDER, $"backup-sources-{Guid.NewGuid():N}.bat");
+            File.WriteAllLines(script, [$"echo %DUPLICATI__OPERATIONNAME%=%DUPLICATI__BACKUP_SOURCES%>>\"{seen}\"", "exit 0"]);
+        }
+        else
+        {
+            script = Path.Combine(BASEFOLDER, $"backup-sources-{Guid.NewGuid():N}.sh");
+            File.WriteAllLines(script, ["#!/bin/sh", $"echo \"$DUPLICATI__OPERATIONNAME=$DUPLICATI__BACKUP_SOURCES\" >>\"{seen}\"", "exit 0"]);
+            File.SetUnixFileMode(script, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        }
+
+        try
+        {
+            await WithAuthenticatedServerAsync(async httpClient =>
+            {
+                var backupId = await CreateBackupAsync(httpClient, backupPassphrase,
+                    extraSettings: [new BackupAndScheduleInputDto.SettingInputDto { Name = "run-script-after", Value = script }]).ConfigureAwait(false);
+
+                await RunTaskAndWaitAsync(httpClient, $"/api/v1/backup/{backupId}/run").ConfigureAwait(false);
+
+                await DirectoryDeleteSafeAsync(this.RESTOREFOLDER).ConfigureAwait(false);
+                Directory.CreateDirectory(this.RESTOREFOLDER);
+                await RestoreAndVerifyAsync(httpClient, backupId, backupPassphrase, this.RESTOREFOLDER, "Sample content").ConfigureAwait(false);
+
+                // The internal option is not warned about as unsupported
+                var connection = (Duplicati.Server.Database.Connection)ServerProgram.DuplicatiWebserver.Provider.GetService(typeof(Duplicati.Server.Database.Connection))!;
+                var notifications = connection.GetNotifications().Where(n => n.BackupID == backupId).ToList();
+                Assert.That(notifications, Is.Empty, string.Join(" | ", notifications.Select(n => $"{n.Type} {n.Title}: {n.Message}")));
+            }).ConfigureAwait(false);
+
+            Assert.That(File.ReadAllLines(seen), Is.EqualTo(new[] { $"Backup={this.DATAFOLDER}", $"Restore={this.DATAFOLDER}" }));
+        }
+        finally
+        {
+            File.Delete(script);
+            File.Delete(seen);
+        }
+    }
+
+    /// <summary>
     /// The new UI lists several folders of a backup at the same time, for example when folders are
     /// opened quickly in the restore tree. Such listings must wait for each other instead of failing
     /// with DatabaseLocked, which only a running operation such as a backup should cause.
@@ -1092,6 +1830,84 @@ public class ServerApiIntegrationTests : BasicSetupHelper
             {
                 await held!.DisposeAsync().ConfigureAwait(false);
             }
+        }).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// A queued task is reported as finished once its result is stored, before its OnFinished
+    /// callback runs. The database must be free by then: a client that sees the task finished and
+    /// lists the files at once was refused with DatabaseLocked, as the lock was only released last.
+    /// </summary>
+    [Test]
+    [Category("Integration")]
+    public async Task TheDatabaseIsFreeWhenAQueuedTaskIsReportedFinished_Async()
+    {
+        File.WriteAllText(Path.Combine(this.DATAFOLDER, "file.txt"), "content");
+
+        await WithAuthenticatedServerAsync(async httpClient =>
+        {
+            var backupId = await CreateBackupAsync(httpClient, "integration-passphrase").ConfigureAwait(false);
+
+            var provider = ServerProgram.DuplicatiWebserver.Provider;
+            var connection = (Duplicati.Server.Database.Connection)provider.GetService(typeof(Duplicati.Server.Database.Connection))!;
+            var tracker = (IDatabaseLockTracker)provider.GetService(typeof(IDatabaseLockTracker))!;
+            var queue = (IQueueRunnerService)provider.GetService(typeof(IQueueRunnerService))!;
+            var backup = connection.GetBackup(backupId)!;
+            var dbPath = Duplicati.Server.Runner.GetEffectiveDBPath(backup);
+
+            string? stateWhenFinished = null;
+            bool? databaseFree = null;
+            var finished = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var task = Duplicati.Server.Runner.CreateTask(Duplicati.Server.Serialization.DuplicatiOperation.BackupOrSync, backup);
+            task.OnFinished = async ex =>
+            {
+                try
+                {
+                    stateWhenFinished = (await GetTaskStateAsync(httpClient, task.TaskID).ConfigureAwait(false)).Status;
+                    var held = tracker.TryAcquire(dbPath);
+                    databaseFree = held != null;
+                    if (held != null)
+                        await held.DisposeAsync().ConfigureAwait(false);
+                    finished.TrySetResult();
+                }
+                catch (Exception e)
+                {
+                    finished.TrySetException(e);
+                }
+            };
+
+            queue.AddTask(task);
+            await finished.Task.WaitAsync(TimeSpan.FromMinutes(2)).ConfigureAwait(false);
+
+            Assert.That(stateWhenFinished, Is.EqualTo("Completed"), "The task should be reported as finished when its OnFinished runs");
+            Assert.That(databaseFree, Is.True, "The database should be free once the task is reported as finished");
+        }).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// By default (--store-task-config=Auto) the task configuration is stored in an encrypted backup.
+    /// A backup with a passphrase and no encryption-module is encrypted with the default module, so its
+    /// configuration must be stored too.
+    /// </summary>
+    [Test]
+    [Category("Integration")]
+    public async Task StoreTaskConfigAutoStoresTheConfigWhenTheDefaultEncryptionModuleIsUsed_Async()
+    {
+        File.WriteAllText(Path.Combine(this.DATAFOLDER, "sample.txt"), "Sample content");
+
+        await WithAuthenticatedServerAsync(async httpClient =>
+        {
+            // The settings have a passphrase and no encryption-module
+            var backupId = await CreateBackupAsync(httpClient, "integration-passphrase").ConfigureAwait(false);
+            await RunTaskAndWaitAsync(httpClient, $"/api/v1/backup/{backupId}/run").ConfigureAwait(false);
+
+            Assert.That(Directory.GetFiles(this.TARGETFOLDER, "*.aes"), Is.Not.Empty, "The backup should be encrypted with the default module");
+
+            var configResponse = await httpClient.PostAsync($"/api/v1/backup/{backupId}/restore-task-config", null).ConfigureAwait(false);
+            configResponse.EnsureSuccessStatusCode();
+            var storedConfig = await configResponse.Content.ReadFromJsonAsync<JsonElement>(JsonOptions).ConfigureAwait(false);
+            Assert.That(storedConfig.ValueKind == JsonValueKind.Array ? storedConfig.GetArrayLength() : -1, Is.EqualTo(1),
+                $"The backup did not store its task configuration: {storedConfig}");
         }).ConfigureAwait(false);
     }
 
@@ -1789,6 +2605,48 @@ public class ServerApiIntegrationTests : BasicSetupHelper
     }
 
     /// <summary>
+    /// The tray icon follows the server state over the websocket the server offers, rather
+    /// than with a long poll, and takes the state as the server sends it there (issue #5273)
+    /// </summary>
+    [Test]
+    [Category("Integration")]
+    public async Task TheTrayIconFollowsTheServerStateOverTheWebsocket_Async()
+    {
+        await WithAuthenticatedServerAsync(async httpClient =>
+        {
+            var messages = new ConcurrentQueue<Library.Logging.LogEntry>();
+            using var scope = Library.Logging.Log.StartScope(messages.Enqueue);
+
+            var passwords = await Duplicati.GUI.TrayIcon.PasswordStorageHelper.CreateAsync($"{httpClient.BaseAddress}", true, "integration-test-password",
+                Duplicati.GUI.TrayIcon.Program.PasswordSource.SuppliedPassword, new Dictionary<string, string?>()).ConfigureAwait(false);
+            using var tray = new Duplicati.GUI.TrayIcon.HttpServerConnection(null, Duplicati.GUI.TrayIcon.Program.PasswordSource.SuppliedPassword,
+                false, "", false, new Dictionary<string, string>(), passwords);
+
+            var paused = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            tray.OnStatusUpdated = status =>
+            {
+                if (status.ProgramState == Duplicati.Server.Serialization.LiveControlState.Paused)
+                    paused.TrySetResult();
+                return Task.CompletedTask;
+            };
+
+            // Wait for the tray to set up the websocket, then change the state
+            var deadline = DateTime.UtcNow.AddSeconds(30);
+            while (!messages.Any(x => x.Id == "TrayIconWebsocketConnected" || x.Id == "TrayIconWebsocketUnavailable") && DateTime.UtcNow < deadline)
+                await Task.Delay(100).ConfigureAwait(false);
+
+            Assert.That(messages.Where(x => x.Id == "TrayIconWebsocketUnavailable").Select(x => x.FormattedMessage), Is.Empty, "the tray should not fall back to the long poll");
+            Assert.That(messages.Any(x => x.Id == "TrayIconWebsocketConnected"), Is.True, "the tray should set up the websocket");
+
+            (await httpClient.PostAsync("/api/v1/serverstate/pause", null).ConfigureAwait(false)).EnsureSuccessStatusCode();
+            await paused.Task.WaitAsync(TimeSpan.FromSeconds(30)).ConfigureAwait(false);
+            Assert.That(tray.Status.ProgramState, Is.EqualTo(Duplicati.Server.Serialization.LiveControlState.Paused));
+
+            (await httpClient.PostAsync("/api/v1/serverstate/resume", null).ConfigureAwait(false)).EnsureSuccessStatusCode();
+        }).ConfigureAwait(false);
+    }
+
+    /// <summary>
     /// Opens a notifications websocket and authenticates it with the token, failing the test if it is rejected
     /// </summary>
     private static async Task<System.Net.WebSockets.ClientWebSocket> ConnectAuthenticatedWebsocketAsync(Uri baseAddress, string token)
@@ -2142,7 +3000,7 @@ public class ServerApiIntegrationTests : BasicSetupHelper
         return new Uri(normalized).AbsoluteUri;
     }
 
-    private async Task<string> CreateBackupAsync(HttpClient httpClient, string passphrase, string? backupName = null, string? targetFolder = null, IEnumerable<BackupAndScheduleInputDto.SettingInputDto>? extraSettings = null)
+    private async Task<string> CreateBackupAsync(HttpClient httpClient, string passphrase, string? backupName = null, string? targetFolder = null, IEnumerable<BackupAndScheduleInputDto.SettingInputDto>? extraSettings = null, Dictionary<string, string>? metadata = null)
     {
         var backupTarget = targetFolder ?? this.TARGETFOLDER;
         Directory.CreateDirectory(backupTarget);
@@ -2168,7 +3026,7 @@ public class ServerApiIntegrationTests : BasicSetupHelper
                 Sources = new[] { this.DATAFOLDER },
                 Settings = settings,
                 Filters = Array.Empty<BackupAndScheduleInputDto.FilterInputDto>(),
-                Metadata = new Dictionary<string, string>()
+                Metadata = metadata ?? new Dictionary<string, string>()
             }
         };
 
@@ -2264,7 +3122,7 @@ public class ServerApiIntegrationTests : BasicSetupHelper
         return await exportResponse.Content.ReadAsByteArrayAsync().ConfigureAwait(false);
     }
 
-    private static async Task<string> ImportConfigurationAsync(HttpClient httpClient, byte[] configBytes)
+    private static async Task<string> ImportConfigurationAsync(HttpClient httpClient, byte[] configBytes, string? globalOptions = null)
     {
         var importRequest = new ImportBackupInputDto(
             Convert.ToBase64String(configBytes),
@@ -2273,7 +3131,8 @@ public class ServerApiIntegrationTests : BasicSetupHelper
             direct: true,
             temporary: false,
             passphrase: null,
-            replace_settings: null);
+            replace_settings: null,
+            global_options: globalOptions);
 
         var response = await httpClient.PostAsJsonAsync("/api/v1/backups/import", importRequest, JsonOptions).ConfigureAwait(false);
         response.EnsureSuccessStatusCode();

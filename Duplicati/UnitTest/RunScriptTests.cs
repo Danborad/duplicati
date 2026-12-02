@@ -463,6 +463,47 @@ namespace Duplicati.UnitTest
 
         [Test]
         [Category("Border")]
+        public async Task ScriptOptionChangesAreLoggedAsync()
+        {
+            // A script can set secrets in options of any type, so no value is logged
+            var values = new[] { "FromScript", "ScriptSecret123", "TelegramSecret456" };
+            var customTargetFolder = Path.Combine(this.TARGETFOLDER, "destination");
+            Directory.CreateDirectory(customTargetFolder);
+            var customSourceFolder = Path.Combine(this.DATAFOLDER, "source2");
+            Directory.CreateDirectory(customSourceFolder);
+            File.WriteAllText(Path.Combine(customSourceFolder, "file2.txt"), "some content");
+
+            var customCommands = new List<string>
+            {
+                $"echo --backup-name={values[0]}",
+                $"echo --passphrase={values[1]}",
+                $"echo --send-telegram-api-key={values[2]}",
+                $"echo --remoteurl=\"file://{customTargetFolder}\"",
+                $"echo --localpath=\"{customSourceFolder}\""
+            };
+
+            var options = new Dictionary<string, string>(this.TestOptions);
+            options["run-script-before"] = CreateScript(0, null, null, 0, customCommands);
+            using (var c = new Library.Main.Controller("file://" + this.TARGETFOLDER, options, null))
+            {
+                var backupResults = await c.BackupAsync(new[] { this.DATAFOLDER });
+                Assert.AreEqual(0, backupResults.Errors.Count());
+                Assert.AreEqual(0, backupResults.Warnings.Count());
+
+                var messages = backupResults.Messages.ToList();
+                Assert.That(messages, Has.Some.Contains("-ScriptChangedOptions]")
+                    .And.Contains("--backup-name")
+                    .And.Contains("--passphrase")
+                    .And.Contains("--send-telegram-api-key"));
+                Assert.That(messages, Has.Some.Contains("-ScriptChangedRemoteUrl]").And.EndsWith("destination"));
+                Assert.That(messages, Has.Some.Contains("-ScriptChangedLocalPath]").And.EndsWith(customSourceFolder));
+                foreach (var value in values)
+                    Assert.That(messages, Has.None.Contains(value));
+            }
+        }
+
+        [Test]
+        [Category("Border")]
         public async Task CustomFilterAsync()
         {
             var expectedFilter = ".*b.*";
@@ -602,6 +643,82 @@ namespace Duplicati.UnitTest
             return File.ReadAllText(captured);
         }
 
+        /// <summary>
+        /// A script command that appends the event, the operation and the backup sources it sees to a file
+        /// </summary>
+        /// <param name="file">The file to append to</param>
+        /// <returns>The command</returns>
+        private static string AppendBackupSourcesCommand(string file)
+            => OperatingSystem.IsWindows()
+                ? $"echo %DUPLICATI__EVENTNAME% %DUPLICATI__OPERATIONNAME%=%DUPLICATI__BACKUP_SOURCES%>>\"{file}\""
+                : $"echo \"$DUPLICATI__EVENTNAME $DUPLICATI__OPERATIONNAME=$DUPLICATI__BACKUP_SOURCES\" >>\"{file}\"";
+
+        [Test]
+        [Category("Border")]
+        public async Task ScriptsSeeTheBackupSourcesAsync()
+        {
+            var seen = Path.Combine(RESTOREFOLDER, "backup-sources.txt");
+            var sampleFile = Path.Combine(DATAFOLDER, "sample.txt");
+            File.WriteAllText(sampleFile, "data");
+            var script = CreateScript(0, null, null, 0, new List<string> { AppendBackupSourcesCommand(seen) });
+
+            // A backup that is not started by the server has its sources as the local path
+            var options = new Dictionary<string, string>(TestOptions)
+            {
+                ["run-script-before"] = script,
+                ["run-script-after"] = script
+            };
+            using (var c = new Controller("file://" + TARGETFOLDER, options, null))
+            {
+                var res = await c.BackupAsync(new[] { DATAFOLDER });
+                Assert.AreEqual(0, res.Errors.Count());
+                Assert.AreEqual(0, res.Warnings.Count());
+            }
+
+            // The server passes the sources of the job to every operation, here a restore of one file
+            var sources = string.Join(Path.PathSeparator.ToString(), DATAFOLDER, Path.Combine(BASEFOLDER, "other-source"));
+            options["restore-path"] = Path.Combine(RESTOREFOLDER, "restored");
+            options[Options.BACKUP_SOURCES_OPTION] = sources;
+            using (var c = new Controller("file://" + TARGETFOLDER, options, null))
+            {
+                var res = await c.RestoreAsync(new[] { sampleFile });
+                Assert.AreEqual(0, res.Errors.Count());
+                // The option is internal, so it is not warned about as unsupported
+                Assert.AreEqual(0, res.Warnings.Count(), string.Join(Environment.NewLine, res.Warnings));
+                Assert.AreEqual(1, res.RestoredFiles);
+            }
+
+            Assert.That(File.ReadAllLines(seen), Is.EqualTo(new[] {
+                $"BEFORE Backup={DATAFOLDER}",
+                $"AFTER Backup={DATAFOLDER}",
+                $"BEFORE Restore={sources}",
+                $"AFTER Restore={sources}"
+            }));
+        }
+
+        [Test]
+        [Category("Border")]
+        public async Task BackupSourcesAreLeftOutWithReducedReportingAsync()
+        {
+            var seen = Path.Combine(RESTOREFOLDER, "backup-sources.txt");
+            File.WriteAllText(Path.Combine(DATAFOLDER, "sample.txt"), "data");
+
+            var options = new Dictionary<string, string>(TestOptions)
+            {
+                ["run-script-before"] = CreateScript(0, null, null, 0, new List<string> { AppendBackupSourcesCommand(seen) }),
+                ["reduced-reporting"] = "true",
+                [Options.BACKUP_SOURCES_OPTION] = DATAFOLDER
+            };
+            using (var c = new Controller("file://" + TARGETFOLDER, options, null))
+            {
+                var res = await c.BackupAsync(new[] { DATAFOLDER });
+                Assert.AreEqual(0, res.Errors.Count());
+            }
+
+            // Like the local path, the sources are content that the reduced form leaves out
+            Assert.That(File.ReadAllLines(seen), Is.EqualTo(new[] { "BEFORE Backup=" }));
+        }
+
         [Test]
         [Category("Border")]
         [TestCase("run-script-after", "Duplicati")]
@@ -680,6 +797,48 @@ namespace Duplicati.UnitTest
             await serve;
 
             Assert.That(received, Is.EqualTo(expectReport ? new[] { "/report" } : Array.Empty<string>()), "Unexpected reports about the stopped backup");
+        }
+
+        [Test]
+        [Category("Border")]
+        [TestCase(false, "BEFORE")]
+        [TestCase(true, "BEFORE one,two")]
+        public async Task RunsPowerShellScriptOnWindowsAsync(bool withArguments, string expectedContent)
+        {
+            if (!OperatingSystem.IsWindows())
+                Assert.Ignore("PowerShell scripts are only wrapped on Windows");
+
+            var outputFile = Path.Combine(this.RESTOREFOLDER, "powershell.txt");
+            var script = Path.GetFullPath(Path.Combine(DATAFOLDER, "run-script.ps1"));
+            File.WriteAllLines(script, new[]
+            {
+                $"Set-Content -LiteralPath '{outputFile}' -Value \"$env:DUPLICATI__EVENTNAME $($args -join ',')\".Trim()",
+                "exit 2"
+            });
+
+            var options = new Dictionary<string, string>(this.TestOptions);
+            options["run-script-timeout"] = "60s";
+            if (withArguments)
+            {
+                options["run-script-before"] = $"\"{script}\" one two";
+                options["run-script-with-arguments"] = "true";
+            }
+            else
+            {
+                options["run-script-before"] = script;
+            }
+
+            using (var c = new Controller("file://" + this.TARGETFOLDER, options, null))
+            {
+                var res = await c.BackupAsync(new[] { this.DATAFOLDER });
+
+                // Exit code 2 from the script is a warning, so the exit code reached Duplicati
+                Assert.AreEqual(ParsedResultType.Warning, res.ParsedResult, string.Join(Environment.NewLine, res.Errors.Concat(res.Warnings)));
+                Assert.That(res.Warnings.Single(), Does.Contain(script));
+            }
+
+            Assert.IsTrue(File.Exists(outputFile), "The PowerShell script did not run");
+            Assert.AreEqual(expectedContent, File.ReadAllText(outputFile).Trim());
         }
 
         private string CreateScript(int exitcode, string stderr = null, string stdout = null, int sleeptime = 0, List<string> customCommands = null)

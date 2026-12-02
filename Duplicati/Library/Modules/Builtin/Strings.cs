@@ -41,59 +41,6 @@ namespace Duplicati.Library.Modules.Builtin.Strings
         public static string Description { get { return LC.L(@"This module exposes a number of common properties that can be used to change the way backends are configured"); } }
         public static string DisplayName { get { return LC.L(@"Configure backend options"); } }
     }
-    internal static class RemoteSynchronization
-    {
-        public static string Description { get { return LC.L(@"This module runs remote synchronization after a successful backup to create a secondary copy (3-2-1)."); } }
-        public static string DisplayName { get { return LC.L(@"Remote synchronization (3-2-1)"); } }
-        public static string BackendSourceShort { get { return LC.L(@"Remote sync source backend"); } }
-        public static string BackendSourceLong { get { return LC.L(@"Specify the source backend string for remote synchronization. If not set, the current backup destination is used."); } }
-        public static string BackendDestinationShort { get { return LC.L(@"Remote sync destination backend"); } }
-        public static string BackendDestinationLong { get { return LC.L(@"Specify the destination backend strings for remote synchronization, comma-separated."); } }
-        public static string AutoCreateFoldersShort { get { return LC.L(@"Create destination folders"); } }
-        public static string AutoCreateFoldersLong { get { return LC.L(@"Automatically create folders in the destination backend if they do not exist."); } }
-        public static string BackendRetriesShort { get { return LC.L(@"Backend retries"); } }
-        public static string BackendRetriesLong { get { return LC.L(@"Number of times to recreate a backend on backend errors."); } }
-        public static string BackendRetryDelayShort { get { return LC.L(@"Backend retry delay"); } }
-        public static string BackendRetryDelayLong { get { return LC.L(@"Delay in milliseconds between backend retries."); } }
-        public static string BackendRetryBackoffShort { get { return LC.L(@"Exponential retry backoff"); } }
-        public static string BackendRetryBackoffLong { get { return LC.L(@"Use exponential backoff for backend retries."); } }
-        public static string ConfirmShort { get { return LC.L(@"Auto confirm remote sync"); } }
-        public static string ConfirmLong { get { return LC.L(@"Automatically confirm the remote synchronization plan to avoid interactive prompts."); } }
-        public static string DryRunShort { get { return LC.L(@"Remote sync dry run"); } }
-        public static string DryRunLong { get { return LC.L(@"Do not write or delete files during remote synchronization."); } }
-        public static string DestinationOptionsShort { get { return LC.L(@"Destination backend options"); } }
-        public static string DestinationOptionsLong { get { return LC.L(@"Space-separated key=value pairs for the destination backend, e.g. ""key1=value1 key2=value2""."); } }
-        public static string ForceShort { get { return LC.L(@"Force remote sync"); } }
-        public static string ForceLong { get { return LC.L(@"Force synchronization, skipping comparisons and overwriting the destination."); } }
-        public static string GlobalOptionsShort { get { return LC.L(@"Global backend options"); } }
-        public static string GlobalOptionsLong { get { return LC.L(@"Space-separated key=value pairs applied to both backends unless overridden."); } }
-        public static string LogFileShort { get { return LC.L(@"Remote sync log file"); } }
-        public static string LogFileLong { get { return LC.L(@"The log file to write to. If not set here, the global options are checked."); } }
-        public static string LogLevelShort { get { return LC.L(@"Remote sync log level"); } }
-        public static string LogLevelLong { get { return LC.L(@"The log level to use. If not set here, the global options are checked."); } }
-        public static string ParseArgumentsOnlyShort { get { return LC.L(@"Parse arguments only"); } }
-        public static string ParseArgumentsOnlyLong { get { return LC.L(@"Only parse the arguments and then exit."); } }
-        public static string ProgressShort { get { return LC.L(@"Show progress"); } }
-        public static string ProgressLong { get { return LC.L(@"Print progress to STDOUT."); } }
-        public static string RetentionShort { get { return LC.L(@"Retention mode"); } }
-        public static string RetentionLong { get { return LC.L(@"Keep old files by renaming instead of deleting them."); } }
-        public static string RetryShort { get { return LC.L(@"Operation retries"); } }
-        public static string RetryLong { get { return LC.L(@"Number of times to retry on errors."); } }
-        public static string SourceOptionsShort { get { return LC.L(@"Source backend options"); } }
-        public static string SourceOptionsLong { get { return LC.L(@"Space-separated key=value pairs for the source backend, e.g. ""key1=value1 key2=value2""."); } }
-        public static string VerifyContentsShort { get { return LC.L(@"Verify contents"); } }
-        public static string VerifyContentsLong { get { return LC.L(@"Verify file contents before overwriting destination files."); } }
-        public static string VerifyGetAfterPutShort { get { return LC.L(@"Verify after upload"); } }
-        public static string VerifyGetAfterPutLong { get { return LC.L(@"Verify files after uploading them."); } }
-        public static string ModeShort { get { return LC.L(@"Remote sync trigger mode"); } }
-        public static string ModeLong { get { return LC.L(@"Specify the trigger modes for remote synchronization, comma-separated: inline (default, after every backup), scheduled (after schedule has passed), counting (after N backups)."); } }
-        public static string ScheduleShort { get { return LC.L(@"Remote sync schedule"); } }
-        public static string ScheduleLong { get { return LC.L(@"Specify the schedule intervals for remote synchronization, comma-separated, e.g. '7.00:00:00,14.00:00:00'."); } }
-        public static string CountShort { get { return LC.L(@"Remote sync backup count"); } }
-        public static string CountLong { get { return LC.L(@"Specify the numbers of backups after which to trigger remote synchronization, comma-separated."); } }
-        public static string SyncOnWarningsShort { get { return LC.L(@"Sync on warnings"); } }
-        public static string SyncOnWarningsLong { get { return LC.L(@"Enable synchronization when the backup completes with warnings."); } }
-    }
     internal static class RunScript
     {
         public static string Description { get { return LC.L(@"Execute a script before starting an operation, and again on completion"); } }
@@ -120,6 +67,8 @@ namespace Duplicati.Library.Modules.Builtin.Strings
     }
     internal static class SendMail
     {
+        public static string TestMessageSubject { get { return LC.L(@"{AppName} test email"); } }
+        public static string TestMessageBody { get { return LC.L(@"This is a test email from {AppName}. The email report settings work, and reports will be sent to this address."); } }
         public static string AcceptAnyCertificateLong(string optionname) { return LC.L(@"Use this option to accept any server certificate, regardless of what errors it may have. Please use --{0} instead, whenever possible.", optionname); }
         public static string AcceptAnyCertificateShort { get { return LC.L(@"Accept any server certificate"); } }
         public static string AcceptSpecifiedCertificateLong { get { return LC.L(@"If your server certificate is reported as invalid (e.g. with self-signed certificates), you can supply the certificate hash (SHA1) to approve it anyway. The hash value must be entered in hex format without spaces or colons. You can enter multiple hashes separated by commas."); } }
@@ -136,10 +85,13 @@ In the message body, certain tokens are replaced:
 %REMOTEURL% - Remote server URL
 %LOCALPATH% - The path to the local files or folders involved in the operation (if any)
 %PARSEDRESULT% - The parsed result, if the operation is a backup. Possible values are: Error, Warning, Success
+%BEGINTIME% - The local time the operation started, e.g. 2026-11-14 09:30:00
+%ENDTIME% - The local time the operation ended, e.g. 2026-11-14 09:42:05
+%DURATION% - The duration of the operation, e.g. 00:12:05, or 1.02:00:00 for a day or more
 
 All command line options are also reported within %value%, e.g. %volsize%. Any unknown/unset value is removed."); } }
         public static string OptionBodyShort { get { return LC.L(@"The message body"); } }
-        public static string OptionBodyHtmlLong(string optionname) { return LC.L(@"Use this option to send the message body given with --{0} as HTML instead of plain text. The values put into the body, such as %RESULT%, are escaped as HTML. The result keeps its line breaks only inside an element such as <pre>, for example: <pre>%RESULT%</pre>", optionname); }
+        public static string OptionBodyHtmlLong(string optionname) { return LC.L(@"Use this option to send the message body given with --{0} as HTML instead of plain text. The values put into the body, such as %RESULT%, are escaped as HTML. The result keeps its line breaks only inside an element such as <pre>, for example: <pre>%RESULT%</pre>. A template that renders HTML is sent as HTML without this option.", optionname); }
         public static string OptionBodyHtmlShort { get { return LC.L(@"Send the message body as HTML"); } }
         public static string OptionPasswordLong { get { return LC.L(@"Use this option to set the password used to authenticate with the SMTP server if required."); } }
         public static string OptionPasswordShort { get { return LC.L(@"SMTP Password"); } }
@@ -156,7 +108,7 @@ Mail Sender <sender>
 Mail Sender <sender@example.com>"); } }
         public static string OptionSenderShort { get { return LC.L(@"Email sender"); } }
         public static string OptionSendlevelLong(string success, string warning, string error, string fatal, string all) { return LC.L(@"You can specify one of ""{0}"", ""{1}"", ""{2}"", ""{3}"".
-You can supply multiple options with a comma separator, e.g. ""{0},{1}"". The special value ""{4}"" is a shorthand for ""{0},{1},{2},{3}"" and will cause all backup operations to send an email.", success, warning, error, fatal, all); }
+You can supply multiple options with a comma separator, e.g. ""{0},{1}"". The special value ""{4}"" is a shorthand for ""{0},{1},{2},{3}"" and will cause every reported operation to send an email.", success, warning, error, fatal, all); }
         public static string OptionSendlevelShort { get { return LC.L(@"The messages to send"); } }
         public static string OptionServerLong { get { return LC.L(@"Use this option to set a URL for the SMTP server, e.g. smtp://example.com:25. Multiple servers can be supplied in a prioritized list, separated with semicolon. If a server fails, the next server in the list is tried, until the message has been sent.
 If no server is supplied, a DNS lookup is performed to find the first recipient's MX record, and all SMTP servers are tried in their priority order until the message is sent.
@@ -188,6 +140,9 @@ In the message, certain tokens are replaced:
 %REMOTEURL% - Remote server URL
 %LOCALPATH% - The path to the local files or folders involved in the operation (if any)
 %PARSEDRESULT% - The parsed result, if the operation is a backup. Possible values are: Error, Warning, Success
+%BEGINTIME% - The local time the operation started, e.g. 2026-11-14 09:30:00
+%ENDTIME% - The local time the operation ended, e.g. 2026-11-14 09:42:05
+%DURATION% - The duration of the operation, e.g. 00:12:05, or 1.02:00:00 for a day or more
 
 All command line options are also reported within %value%, e.g. %volsize%. Any unknown/unset value is removed."); } }
         public static string SendxmppmessageShort { get { return LC.L(@"The message template"); } }
@@ -196,7 +151,7 @@ All command line options are also reported within %value%, e.g. %volsize%. Any u
         public static string SendxmpppasswordLong { get { return LC.L(@"Use this option to set a password for the account that will send the message."); } }
         public static string SendxmpppasswordShort { get { return LC.L(@"The XMPP password"); } }
         public static string SendxmpplevelLong(string success, string warning, string error, string fatal, string all) { return LC.L(@"You can specify one of ""{0}"", ""{1}"", ""{2}"", ""{3}"".
-You can supply multiple options with a comma separator, e.g. ""{0},{1}"". The special value ""{4}"" is a shorthand for ""{0},{1},{2},{3}"" and will cause all backup operations to send a message.", success, warning, error, fatal, all); }
+You can supply multiple options with a comma separator, e.g. ""{0},{1}"". The special value ""{4}"" is a shorthand for ""{0},{1},{2},{3}"" and will cause every reported operation to send a message.", success, warning, error, fatal, all); }
         public static string SendxmpplevelShort { get { return LC.L(@"The messages to send"); } }
         public static string SendxmppanyoperationLong { get { return LC.L(@"By default, messages will only be sent after a backup operation. Use this option to send messages for all operations."); } }
         public static string SendxmppanyoperationShort { get { return LC.L(@"Send messages for all operations"); } }
@@ -225,6 +180,9 @@ In the message, certain tokens are replaced:
 %REMOTEURL% - Remote server URL
 %LOCALPATH% - The path to the local files or folders involved in the operation (if any)
 %PARSEDRESULT% - The parsed result, if the operation is a backup. Possible values are: Error, Warning, Success
+%BEGINTIME% - The local time the operation started, e.g. 2026-11-14 09:30:00
+%ENDTIME% - The local time the operation ended, e.g. 2026-11-14 09:42:05
+%DURATION% - The duration of the operation, e.g. 00:12:05, or 1.02:00:00 for a day or more
 
 All command line options are also reported within %value%, e.g. %volsize%. Any unknown/unset value is removed.");
 
@@ -236,12 +194,30 @@ All command line options are also reported within %value%, e.g. %volsize%. Any u
         public static string SendTelegramTopicShort => LC.L(@"The Telegram topic ID");
         public static string SendTelegramTopicLong => LC.L(@"Topic ID for the Topic in the telegram group. For more information on Telegram setup, refer to documentation.");
         public static string SendTelegramlevelLong(string success, string warning, string error, string fatal, string all) { return LC.L(@"You can specify one of ""{0}"", ""{1}"", ""{2}"", ""{3}"".
-You can supply multiple options with a comma separator, e.g. ""{0},{1}"". The special value ""{4}"" is a shorthand for ""{0},{1},{2},{3}"" and will cause all backup operations to send a message.", success, warning, error, fatal, all); }
+You can supply multiple options with a comma separator, e.g. ""{0},{1}"". The special value ""{4}"" is a shorthand for ""{0},{1},{2},{3}"" and will cause every reported operation to send a message.", success, warning, error, fatal, all); }
         public static string SendTelegramLevelShort => LC.L(@"The messages to send");
         public static string SendTelegramManyOperationLong => LC.L(@"By default, messages will only be sent after a backup operation. Use this option to send messages for all operations.");
         public static string SendTelegramManyOperationShort => LC.L(@"Send messages for all operations");
         public static string SendTelegramExtraParametersLong { get { return LC.L(@"Use this option to set extra parameters for the message body. This parameter can either be a querystring (e.g. 'parameter1=value1&parameter2=value2') or a JSON key/value object."); } }
         public static string SendTelegramExtraParametersShort { get { return LC.L(@"Extra parameters for the message sent"); } }
+    }
+
+    internal static class PrometheusReport
+    {
+        public static string DisplayName { get { return LC.L(@"Prometheus report module"); } }
+        public static string Description { get { return LC.L(@"This module reports the result of each run as Prometheus metrics, in a file for the textfile collector of the node exporter or pushed to a Pushgateway"); } }
+        public static string TextfileShort { get { return LC.L(@"File for the Prometheus metrics"); } }
+        public static string TextfileLong { get { return LC.L(@"Use this option to write the metrics of each run to this file, in the Prometheus text format. Point the textfile collector of the node exporter at its folder; the collector only reads files whose name ends with .prom. The file is replaced at once, so the collector never reads half of it. Use a different file for each backup."); } }
+        public static string PushgatewayUrlShort { get { return LC.L(@"Prometheus Pushgateway URL"); } }
+        public static string PushgatewayUrlLong { get { return LC.L(@"Use this option to push the metrics of each run to a Prometheus Pushgateway, such as http://pushgateway:9091. The metrics are grouped by job, backup name and operation, and each run replaces the metrics of the earlier run of the same group. A user and password in the URL are sent as Basic authentication."); } }
+        public static string JobShort { get { return LC.L(@"Prometheus job name"); } }
+        public static string JobLong(string pushgatewayoption) { return LC.L(@"The job name the metrics are pushed under with --{0}.", pushgatewayoption); }
+        public static string OperationsShort { get { return LC.L(@"Operations reported to Prometheus"); } }
+        public static string OperationsLong { get { return LC.L(@"The operations whose results are reported to Prometheus, separated by commas."); } }
+        public static string FormatError(string message) { return LC.L(@"Failed to make the Prometheus metrics: {0}", message); }
+        public static string TextfileError(string path, string message) { return LC.L(@"Failed to write the Prometheus metrics to {0}: {1}", path, message); }
+        public static string PushError(string message) { return LC.L(@"Failed to push the Prometheus metrics: {0}", message); }
+        public static string PushRejected(int status, string reason, string body) { return LC.L(@"The Pushgateway answered {0} {1}: {2}", status, reason, body); }
     }
 
     internal static class SendHttpMessage
@@ -257,6 +233,9 @@ In the message, certain tokens are replaced:
 %REMOTEURL% - Remote server URL
 %LOCALPATH% - The path to the local files or folders involved in the operation (if any)
 %PARSEDRESULT% - The parsed result, if the operation is a backup. Possible values are: Error, Warning, Success
+%BEGINTIME% - The local time the operation started, e.g. 2026-11-14 09:30:00
+%ENDTIME% - The local time the operation ended, e.g. 2026-11-14 09:42:05
+%DURATION% - The duration of the operation, e.g. 00:12:05, or 1.02:00:00 for a day or more
 
 All command line options are also reported within %value%, e.g. %volsize%. Any unknown/unset value is removed."); } }
         public static string SendhttpmessageShort { get { return LC.L(@"The message template"); } }
@@ -264,8 +243,11 @@ All command line options are also reported within %value%, e.g. %volsize%. Any u
         public static string SendhttpmessageparameternameShort { get { return LC.L(@"The name of the parameter to send the message as"); } }
         public static string SendhttpextraparametersLong { get { return LC.L(@"Use this option to set extra parameters for the message body. This parameter can either be a querystring (e.g. 'parameter1=value1&parameter2=value2') or a JSON key/value object."); } }
         public static string SendhttpextraparametersShort { get { return LC.L(@"Extra parameters for the message sent"); } }
+        public static string SendhttpheadersLong { get { return LC.L(@"Use this option to send extra headers with the HTTP report, for example an API key the receiving service asks for. Write the headers as a JSON object that maps each header name to its value, for example the name ""X-Api-Key"" to the value ""abc123"". A header given here replaces the one the report would set otherwise, such as the authentication from the URL."); } }
+        public static string SendhttpheadersShort { get { return LC.L(@"Extra headers for the message sent"); } }
+        public static string InvalidHeaders(string option, string reason) { return LC.L(@"The value of --{0} was ignored: {1}", option, reason); }
         public static string SendhttplevelLong(string success, string warning, string error, string fatal, string all) { return LC.L(@"You can specify one of ""{0}"", ""{1}"", ""{2}"", ""{3}"".
-You can supply multiple options with a comma separator, e.g. ""{0},{1}"". The special value ""{4}"" is a shorthand for ""{0},{1},{2},{3}"" and will cause all backup operations to send a message.", success, warning, error, fatal, all); }
+You can supply multiple options with a comma separator, e.g. ""{0},{1}"". The special value ""{4}"" is a shorthand for ""{0},{1},{2},{3}"" and will cause every reported operation to send a message.", success, warning, error, fatal, all); }
         public static string SendhttplevelShort { get { return LC.L(@"The messages to send"); } }
         public static string SendhttpanyoperationLong { get { return LC.L(@"By default, messages will only be sent after a backup operation. Use this option to send messages for all operations."); } }
         public static string SendhttpanyoperationShort { get { return LC.L(@"Send messages for all operations"); } }
@@ -300,6 +282,9 @@ You can supply multiple options with a comma separator, e.g. ""{0},{1}"". The sp
         public static string OptionOperationsShort { get { return LC.L(@"Send messages for the listed operations"); } }
         public static string ResultFormatLong(IEnumerable<string> options) { return LC.L(@"Use this option to select the output format for results. Available formats: {0}", string.Join(", ", options)); }
         public static string ResultFormatShort { get { return LC.L(@"Select the output format for results"); } }
+        public static string TemplateBodyLong(string formatoption, string templateformat, string extension, string templateoption) { return LC.L(@"If --{0} is set to {1}, this value can instead be the path to a Handlebars template file with the {2} extension. The rendered template is then the whole message. Any other value gets the bundled template picked with --{3} for %RESULT%.", formatoption, templateformat, extension, templateoption); }
+        public static string ResultTemplateShort { get { return LC.L(@"Select the template for results"); } }
+        public static string ResultTemplateLong(string formatoption, string templateformat, string bodyoption, string extension) { return LC.L(@"Use this option to select the bundled template that renders the result, when --{0} is set to {1}. A template that renders HTML makes the message HTML. To use a template of your own, set --{2} to the path of a Handlebars template file with the {3} extension, which is used instead of this option.", formatoption, templateformat, bodyoption, extension); }
     }
 
     internal static class HttpReportStatus
