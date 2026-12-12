@@ -38,6 +38,7 @@ public record JWTConfig
     public int RefreshTokenDurationInMinutes { get; init; } = 60 * 24 * 30;
     public int RefreshTokenShortLivedDurationInMinutes { get; init; } = 60 * 2;
     public int SigninTokenDurationInMinutes { get; init; } = 5;
+    public int SigninTokenShortLivedDurationInSeconds { get; init; } = 60;
     public int SingleOperationTokenDurationInMinutes { get; init; } = 1;
     public int MaxRefreshTokenDrift { get; init; } = 1;
     public int MaxRefreshTokenDriftSeconds { get; init; } = 30;
@@ -66,18 +67,23 @@ public class JWTTokenProvider(Func<JWTConfig> getJWTConfig) : IJWTTokenProvider
 
     private const string TemporaryFamilyId = "temporary";
     private const string ForeverTokenUserId = "forever-token";
-    public string CreateSingleOperationToken(string userId, string operation)
+    public string CreateSingleOperationToken(string userId, string operation, string? resourceId)
         => GenerateToken([
             new Claim(Claims.Type, TokenType.SingleOperationToken.ToString()),
             new Claim(Claims.UserId, userId),
-            new Claim(Claims.Operation, operation)
+            new Claim(Claims.Operation, operation),
+            .. resourceId == null ? Array.Empty<Claim>() : [new Claim(Claims.ResourceId, resourceId)]
         ], DateTime.Now, expires: DateTime.Now.AddMinutes(jWTConfig.SingleOperationTokenDurationInMinutes));
 
-    public string CreateSigninToken(string userId)
+    public string CreateSigninToken(string userId, bool shortLived)
         => GenerateToken([
             new Claim(Claims.Type, TokenType.SigninToken.ToString()),
-            new Claim(Claims.UserId, userId)
-        ], DateTime.Now, expires: DateTime.Now.AddMinutes(jWTConfig.SigninTokenDurationInMinutes));
+            new Claim(Claims.UserId, userId),
+            // The unique ID makes it possible to refuse a token that has been used before
+            new Claim(Claims.UniqueId, Convert.ToHexString(System.Security.Cryptography.RandomNumberGenerator.GetBytes(16)))
+        ], DateTime.Now, expires: shortLived
+            ? DateTime.Now.AddSeconds(jWTConfig.SigninTokenShortLivedDurationInSeconds)
+            : DateTime.Now.AddMinutes(jWTConfig.SigninTokenDurationInMinutes));
 
     public string CreateAccessToken(string userId, string tokenFamilyId, TimeSpan? expiration = null)
         => GenerateToken([
@@ -147,7 +153,8 @@ public class JWTTokenProvider(Func<JWTConfig> getJWTConfig) : IJWTTokenProvider
             jwtToken.ValidFrom,
             jwtToken.ValidTo,
             jwtToken.Claims.First(c => c.Type == Claims.UserId).Value,
-            jwtToken.Claims.First(c => c.Type == Claims.Operation).Value
+            jwtToken.Claims.First(c => c.Type == Claims.Operation).Value,
+            jwtToken.Claims.FirstOrDefault(c => c.Type == Claims.ResourceId)?.Value
         );
     }
 
@@ -155,10 +162,16 @@ public class JWTTokenProvider(Func<JWTConfig> getJWTConfig) : IJWTTokenProvider
     {
         var jwtToken = ParseAndValidateToken(token, TokenType.SigninToken);
 
+        // Tokens from before the unique ID was added are identified by their signature
+        var tokenId = jwtToken.Claims.FirstOrDefault(c => c.Type == Claims.UniqueId)?.Value;
+        if (string.IsNullOrWhiteSpace(tokenId))
+            tokenId = jwtToken.RawSignature;
+
         return new IJWTTokenProvider.SigninToken(
             jwtToken.ValidFrom,
             jwtToken.ValidTo,
-            jwtToken.Claims.First(c => c.Type == Claims.UserId).Value
+            jwtToken.Claims.First(c => c.Type == Claims.UserId).Value,
+            tokenId
         );
     }
 
@@ -206,6 +219,11 @@ public class JWTTokenProvider(Func<JWTConfig> getJWTConfig) : IJWTTokenProvider
         throw new SecurityTokenValidationException("Invalid token type");
     }
 
+    /// <summary>
+    /// The time a token is accepted after it has expired
+    /// </summary>
+    public static readonly TimeSpan TokenClockSkew = TimeSpan.FromSeconds(5);
+
     public static TokenValidationParameters GetTokenValidationParameters(JWTConfig jWTConfig)
     {
         return new TokenValidationParameters
@@ -219,7 +237,7 @@ public class JWTTokenProvider(Func<JWTConfig> getJWTConfig) : IJWTTokenProvider
             ValidIssuer = jWTConfig.Authority,
             ValidAudience = jWTConfig.Audience,
             IssuerSigningKey = jWTConfig.SymmetricSecurityKey(),
-            ClockSkew = TimeSpan.FromSeconds(5)
+            ClockSkew = TokenClockSkew
         };
     }
 
@@ -277,8 +295,10 @@ public class JWTTokenProvider(Func<JWTConfig> getJWTConfig) : IJWTTokenProvider
         public const string Counter = "cnt";
         public const string IssuedAt = "iat";
         public const string Operation = "sop";
+        public const string ResourceId = "rid";
         public const string Nonce = "nce";
         public const string TokenId = "mti";
+        public const string UniqueId = "jti";
     }
 
 }

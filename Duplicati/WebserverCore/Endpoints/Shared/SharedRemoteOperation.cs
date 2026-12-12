@@ -178,84 +178,74 @@ public class SharedRemoteOperation
     /// <returns>The unmasked URL</returns>
     private static string UnmaskUrl(Connection connection, string maskedurl, string? backupId, long connectionStringId, string? prefix)
     {
-        var candidates = new List<string>();
-
-        // 1. If an explicit connectionStringId was supplied, it is the most direct source of truth
-        if (connectionStringId > 0)
-        {
-            var csUrl = connection.GetConnectionString(connectionStringId)?.BaseUrl;
-            if (!string.IsNullOrWhiteSpace(csUrl))
-                candidates.Add(csUrl);
-        }
-
-        // 2. If a backupId was supplied, collect the backup's TargetURL, AdditionalTargetURLs, and connection strings
         var backup = !string.IsNullOrWhiteSpace(backupId) ? connection.GetBackup(backupId) : null;
-        if (backup != null)
+
+        // The stored URLs that the masked values may come from, as a priority list.
+        // The masked URL can be any of the destinations of the backup, and the values are only
+        // copied from a stored URL with the same destination as the masked URL.
+        var previousUrls = new List<string>();
+        if (!string.IsNullOrWhiteSpace(prefix) && backup?.Sources != null)
         {
-            if (!string.IsNullOrWhiteSpace(backup.TargetURL))
-                candidates.Add(backup.TargetURL);
-
-            if (backup.AdditionalTargetURLs != null)
-            {
-                foreach (var t in backup.AdditionalTargetURLs)
-                {
-                    if (!string.IsNullOrWhiteSpace(t.TargetUrl))
-                        candidates.Add(t.TargetUrl);
-                }
-            }
-
-            if (backup.ConnectionStringID > 0)
-            {
-                var csUrl = connection.GetConnectionString(backup.ConnectionStringID)?.BaseUrl;
-                if (!string.IsNullOrWhiteSpace(csUrl))
-                    candidates.Add(csUrl);
-            }
-
-            if (!string.IsNullOrWhiteSpace(prefix) && backup.Sources != null)
-            {
-                var src = backup.Sources.FirstOrDefault(s => s.StartsWith(prefix + '|', StringComparison.Ordinal));
-                if (!string.IsNullOrWhiteSpace(src))
-                {
-                    var u = src.Split('|', 2).LastOrDefault();
-                    if (!string.IsNullOrWhiteSpace(u))
-                        candidates.Add(u);
-                }
-            }
+            // A remote source only gets its values from the source with the same prefix
+            var source = backup.Sources.FirstOrDefault(s => s.StartsWith(prefix + '|', StringComparison.Ordinal));
+            var sourceUrl = source?.Split('|', 2).LastOrDefault();
+            if (!string.IsNullOrWhiteSpace(sourceUrl))
+                previousUrls.Add(sourceUrl);
         }
-
-        // 3. Fallback: if the URL still contains a password placeholder and was not unmasked,
-        // search all saved connection strings matching the same scheme and host
-        if (Connection.UrlContainsPasswordPlaceholder(maskedurl))
+        else
         {
-            var allCs = connection.GetConnectionStrings();
-            if (allCs != null && allCs.Length > 0)
+            // The connection string is first, as the request names it as the place the URL comes from
+            var connectionStringUrl = connectionStringId > 0 ? connection.GetConnectionString(connectionStringId)?.BaseUrl : null;
+            if (!string.IsNullOrWhiteSpace(connectionStringUrl))
+                previousUrls.Add(connectionStringUrl);
+
+            if (!string.IsNullOrWhiteSpace(backup?.TargetURL))
+                previousUrls.Add(backup.TargetURL);
+
+            foreach (var target in backup?.AdditionalTargetURLs ?? [])
+                if (!string.IsNullOrWhiteSpace(target?.TargetUrl))
+                    previousUrls.Add(target.TargetUrl);
+
+            if (backup?.ConnectionStringID > 0)
             {
-                try
+                var backupCsUrl = connection.GetConnectionString(backup.ConnectionStringID)?.BaseUrl;
+                if (!string.IsNullOrWhiteSpace(backupCsUrl))
+                    previousUrls.Add(backupCsUrl);
+            }
+
+            // Fallback: search saved connection strings matching the same scheme and host
+            if (Connection.UrlContainsPasswordPlaceholder(maskedurl))
+            {
+                var allCs = connection.GetConnectionStrings();
+                if (allCs != null && allCs.Length > 0)
                 {
-                    var maskedUri = new Library.Utility.RelaxedUri(maskedurl);
-                    foreach (var cs in allCs)
+                    try
                     {
-                        if (string.IsNullOrWhiteSpace(cs.BaseUrl) || Connection.UrlContainsPasswordPlaceholder(cs.BaseUrl))
-                            continue;
-                        try
+                        var maskedUri = new Library.Utility.RelaxedUri(maskedurl);
+                        foreach (var cs in allCs)
                         {
-                            var csUri = new Library.Utility.RelaxedUri(cs.BaseUrl);
-                            if (string.Equals(csUri.Scheme, maskedUri.Scheme, StringComparison.OrdinalIgnoreCase) &&
-                                string.Equals(csUri.Host, maskedUri.Host, StringComparison.OrdinalIgnoreCase))
+                            if (string.IsNullOrWhiteSpace(cs.BaseUrl) || Connection.UrlContainsPasswordPlaceholder(cs.BaseUrl))
+                                continue;
+                            try
                             {
-                                candidates.Add(cs.BaseUrl);
+                                var csUri = new Library.Utility.RelaxedUri(cs.BaseUrl);
+                                if (string.Equals(csUri.Scheme, maskedUri.Scheme, StringComparison.OrdinalIgnoreCase) &&
+                                    string.Equals(csUri.Host, maskedUri.Host, StringComparison.OrdinalIgnoreCase))
+                                {
+                                    previousUrls.Add(cs.BaseUrl);
+                                }
                             }
+                            catch { }
                         }
-                        catch { }
                     }
+                    catch { }
                 }
-                catch { }
             }
         }
 
-        var unmasked = candidates.Count == 0
+        var unmasked = previousUrls.Count == 0
             ? maskedurl
-            : QuerystringMasking.Unmask(maskedurl, candidates);
+            : QuerystringMasking.Unmask(maskedurl, previousUrls);
 
         if (Connection.UrlContainsPasswordPlaceholder(unmasked))
             throw new ArgumentException("Unmasked URL contains password placeholder");

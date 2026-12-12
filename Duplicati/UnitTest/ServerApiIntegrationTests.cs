@@ -2722,6 +2722,39 @@ public partial class ServerApiIntegrationTests : BasicSetupHelper
     }
 
     /// <summary>
+    /// A browser can send a refresh and never get the answer, for example when the computer
+    /// goes to sleep, and then send the same refresh token again. The server has already moved
+    /// the token family one step on, so it accepts a token that is one step behind for a short
+    /// while instead of logging the user out (issue #5508). A token two steps behind is still
+    /// treated as a re-used token.
+    /// </summary>
+    [Test]
+    [Category("Integration")]
+    public async Task ARefreshTokenOneStepBehindIsAccepted_Async()
+    {
+        await WithAuthenticatedServerAsync(async httpClient =>
+        {
+            using var client = new HttpClient(new HttpClientHandler { UseCookies = false }) { BaseAddress = httpClient.BaseAddress };
+
+            var login = await client.PostAsJsonAsync("/api/v1/auth/login", new { password = "integration-test-password", rememberMe = true }, JsonOptions).ConfigureAwait(false);
+            login.EnsureSuccessStatusCode();
+            var cookie = login.Headers.GetValues("Set-Cookie").Single(c => c.StartsWith("RefreshToken_", StringComparison.Ordinal) && !c.Contains("expires=Thu, 01 Jan 1970", StringComparison.OrdinalIgnoreCase)).Split(';')[0];
+            var nonce = (await login.Content.ReadFromJsonAsync<AccessTokenOutputDto>(JsonOptions).ConfigureAwait(false))!.RefreshNonce;
+
+            async Task<HttpStatusCode> RefreshAsync()
+            {
+                using var refresh = new HttpRequestMessage(HttpMethod.Post, "/api/v1/auth/refresh") { Content = JsonContent.Create(new { nonce }) };
+                refresh.Headers.Add("Cookie", cookie);
+                return (await client.SendAsync(refresh).ConfigureAwait(false)).StatusCode;
+            }
+
+            Assert.That(await RefreshAsync().ConfigureAwait(false), Is.EqualTo(HttpStatusCode.OK), "The first refresh should be accepted");
+            Assert.That(await RefreshAsync().ConfigureAwait(false), Is.EqualTo(HttpStatusCode.OK), "The same token again, one step behind, should be accepted");
+            Assert.That(await RefreshAsync().ConfigureAwait(false), Is.EqualTo(HttpStatusCode.Unauthorized), "The same token two steps behind should be rejected");
+        }).ConfigureAwait(false);
+    }
+
+    /// <summary>
     /// The server opened, created or upgraded its database before it checked that no other
     /// server was running. Two servers started at the same time, such as from two startup
     /// entries, then upgraded the same database at once, and the one that failed copied its
@@ -2970,7 +3003,7 @@ public partial class ServerApiIntegrationTests : BasicSetupHelper
 
             // The options the task runs with: the backup's settings, then the task's own options, as Runner does
             var backup = connection.GetBackup(backupId)!;
-            var options = Runner.ApplyOptions(connection, backup, Runner.GetCommonOptions(connection), out _);
+            var options = Runner.ApplyOptions(connection, backup, Runner.GetCommonOptions(connection), false, out _);
             foreach (var option in task.ExtraOptions!)
                 options[option.Key] = option.Value;
 
@@ -3000,7 +3033,7 @@ public partial class ServerApiIntegrationTests : BasicSetupHelper
         return new Uri(normalized).AbsoluteUri;
     }
 
-    private async Task<string> CreateBackupAsync(HttpClient httpClient, string passphrase, string? backupName = null, string? targetFolder = null, IEnumerable<BackupAndScheduleInputDto.SettingInputDto>? extraSettings = null, Dictionary<string, string>? metadata = null)
+    private async Task<string> CreateBackupAsync(HttpClient httpClient, string passphrase, string? backupName = null, string? targetFolder = null, IEnumerable<BackupAndScheduleInputDto.SettingInputDto>? extraSettings = null, Dictionary<string, string>? metadata = null, string[]? sources = null)
     {
         var backupTarget = targetFolder ?? this.TARGETFOLDER;
         Directory.CreateDirectory(backupTarget);
@@ -3023,7 +3056,7 @@ public partial class ServerApiIntegrationTests : BasicSetupHelper
                 Name = backupName ?? $"API integration backup {Guid.NewGuid():N}",
                 Description = "Integration test backup",
                 TargetURL = BuildFileBackendUrl(backupTarget),
-                Sources = new[] { this.DATAFOLDER },
+                Sources = sources ?? new[] { this.DATAFOLDER },
                 Settings = settings,
                 Filters = Array.Empty<BackupAndScheduleInputDto.FilterInputDto>(),
                 Metadata = metadata ?? new Dictionary<string, string>()
@@ -3112,12 +3145,7 @@ public partial class ServerApiIntegrationTests : BasicSetupHelper
 
     private static async Task<byte[]> ExportConfigurationAsync(HttpClient httpClient, string backupId, bool exportPasswords = true)
     {
-        var tokenResponse = await httpClient.PostAsync("/api/v1/auth/issuetoken/export", null).ConfigureAwait(false);
-        tokenResponse.EnsureSuccessStatusCode();
-        var token = await tokenResponse.Content.ReadFromJsonAsync<SingleOperationTokenOutputDto>(JsonOptions).ConfigureAwait(false)
-                    ?? throw new InvalidOperationException("Token response was empty");
-
-        var exportResponse = await httpClient.GetAsync($"/api/v1/backup/{backupId}/export?token={Uri.EscapeDataString(token.Token)}&export-passwords={exportPasswords.ToString().ToLowerInvariant()}").ConfigureAwait(false);
+        var exportResponse = await httpClient.PostAsJsonAsync($"/api/v1/backup/{backupId}/export", new { ExportPasswords = exportPasswords, Passphrase = (string?)null }).ConfigureAwait(false);
         exportResponse.EnsureSuccessStatusCode();
         return await exportResponse.Content.ReadAsByteArrayAsync().ConfigureAwait(false);
     }
@@ -3256,5 +3284,31 @@ public partial class ServerApiIntegrationTests : BasicSetupHelper
         {
             // Ignore cleanup errors
         }
+    }
+
+    /// <summary>
+    /// A signin token is handed to a browser and could be read on the way there,
+    /// so the server only accepts it once.
+    /// </summary>
+    [Test]
+    [Category("Integration")]
+    public async Task SigninTokenOnlyWorksOnce_Async()
+    {
+        await WithAuthenticatedServerAsync(async httpClient =>
+        {
+            using var client = new HttpClient(new HttpClientHandler { UseCookies = false }) { BaseAddress = httpClient.BaseAddress };
+
+            var issue = await client.PostAsJsonAsync("/api/v1/auth/issuesignintoken", new { password = "integration-test-password" }, JsonOptions).ConfigureAwait(false);
+            issue.EnsureSuccessStatusCode();
+            using var issued = JsonDocument.Parse(await issue.Content.ReadAsStringAsync().ConfigureAwait(false));
+            var token = issued.RootElement.GetProperty("Token").GetString();
+
+            var first = await client.PostAsJsonAsync("/api/v1/auth/signin", new { signinToken = token, rememberMe = false }, JsonOptions).ConfigureAwait(false);
+            Assert.That(first.StatusCode, Is.EqualTo(HttpStatusCode.OK), "The first use of the token should sign in");
+
+            var second = await client.PostAsJsonAsync("/api/v1/auth/signin", new { signinToken = token, rememberMe = false }, JsonOptions).ConfigureAwait(false);
+            Assert.That(second.StatusCode, Is.EqualTo(HttpStatusCode.Unauthorized), "The second use of the token should be refused");
+            Assert.That(await second.Content.ReadAsStringAsync().ConfigureAwait(false), Does.Contain("already been used"));
+        }).ConfigureAwait(false);
     }
 }

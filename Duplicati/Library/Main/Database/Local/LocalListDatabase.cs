@@ -391,7 +391,7 @@ namespace Duplicati.Library.Main.Database.Local
                 if (!string.IsNullOrWhiteSpace(prefixrule))
                     await cmd.SetCommandAndParameters($@"
                             DELETE FROM ""{tmpnames.Tablename}""
-                            WHERE SUBSTR(""Path"", 1, {Library.Utility.Utility.FormatInvariantValue(prefixrule.Length)}) != @Rule
+                            WHERE SUBSTR(""Path"", 1, LENGTH(@Rule)) != @Rule
                         ")
                         .SetParameterValue("@Rule", prefixrule)
                         .ExecuteNonQueryAsync(true, token)
@@ -424,7 +424,7 @@ namespace Duplicati.Library.Main.Database.Local
                 await cmd.SetCommandAndParameters($@"
                         SELECT COUNT(*)
                         FROM ""{tmpnames.Tablename}""
-                        WHERE SUBSTR(""Path"", 1, @PrefixLength) = @Prefix
+                        WHERE SUBSTR(""Path"", 1, LENGTH(@Prefix)) = @Prefix
                     ")
                     .PrepareAsync(token)
                     .ConfigureAwait(false);
@@ -433,7 +433,6 @@ namespace Duplicati.Library.Main.Database.Local
                 {
                     var mp = Util.AppendDirSeparator(maxpath, dirsep);
                     foundfiles = await cmd
-                        .SetParameterValue("@PrefixLength", mp.Length)
                         .SetParameterValue("@Prefix", mp)
                         .ExecuteScalarInt64Async(0, token)
                         .ConfigureAwait(false);
@@ -1483,7 +1482,9 @@ namespace Duplicati.Library.Main.Database.Local
                         THEN 1
                         ELSE 0
                     END AS ""IsSymlink"",
-                    ""fe"".""Lastmodified""
+                    ""fe"".""Lastmodified"",
+                    ""b"".""FullHash"" AS ""Hash"",
+                    ""mb"".""FullHash"" AS ""MetadataHash""
                 FROM ""FilesetEntry"" ""fe""
                 INNER JOIN ""FileLookup"" ""fl""
                     ON ""fe"".""FileID"" = ""fl"".""ID""
@@ -1493,6 +1494,10 @@ namespace Duplicati.Library.Main.Database.Local
                     ON ""fe"".""FilesetID"" = ""f"".""ID""
                 LEFT JOIN ""Blockset"" ""b""
                     ON ""fl"".""BlocksetID"" = ""b"".""ID""
+                LEFT JOIN ""Metadataset"" ""m""
+                    ON ""fl"".""MetadataID"" = ""m"".""ID""
+                LEFT JOIN ""Blockset"" ""mb""
+                    ON ""m"".""BlocksetID"" = ""mb"".""ID""
                 {countWhere}
                 ORDER BY
                     ""pp"".""Prefix"" ASC,
@@ -1535,7 +1540,9 @@ namespace Duplicati.Library.Main.Database.Local
                     size,
                     isDirectory,
                     isSymlink,
-                    lastModified
+                    lastModified,
+                    rd.ConvertValueToString(7),
+                    rd.ConvertValueToString(8)
                 ));
             }
 

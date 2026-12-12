@@ -144,7 +144,8 @@ internal class UserTypeSourceEntry(SourceProvider provider, string path, GraphUs
             yield break;
 
         // Don't introduce another level for the root folder, just enumerate its contents here
-        var p = new UserMailboxFolderSourceEntry(provider, user, this.Path, rootFolder, null);
+        var wellKnownFolderNames = await provider.UserEmailApi.GetWellKnownMailFolderNamesAsync(user.Id, cancellationToken).ConfigureAwait(false);
+        var p = new UserMailboxFolderSourceEntry(provider, user, this.Path, rootFolder, null, wellKnownFolderNames);
         await foreach (var entry in p.Enumerate(cancellationToken).ConfigureAwait(false))
         {
             if (cancellationToken.IsCancellationRequested)
@@ -268,8 +269,8 @@ internal class UserTypeSourceEntry(SourceProvider provider, string path, GraphUs
     {
         var taskLists = EnumerationHelper.EndOnError(
             provider.TodoApi.ListUserTaskListsAsync(user.Id, cancellationToken),
-            APIHelper.IsTodoBadRequest,
-            ex => LogApiRejectedOnce("TodoRejected", "To Do lists cannot be listed with the application token, so To Do is skipped for all users", ex),
+            APIHelper.IsTodoNotAvailable,
+            ex => LogMailboxNotEnabled("To Do", ex),
             cancellationToken);
 
         await foreach (var taskList in taskLists.ConfigureAwait(false))

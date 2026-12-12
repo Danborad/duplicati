@@ -46,13 +46,15 @@ public interface ITaskQueueService
     Dto.GetTaskStateDto GetTaskInfo(long taskid);
 
     /// <summary>
-    /// Stops a task with the specified task ID. This will stop the task if it is currently running.
+    /// Stops a task with the specified task ID. This will stop the task if it is currently running,
+    /// and remove it from the queue if it is waiting.
     /// </summary>
     /// <param name="taskid">The ID of the task to stop.</param>
     Task StopTaskAsync(long taskid);
 
     /// <summary>
-    /// Aborts a task with the specified task ID. This will immediately terminate the task with minimal waiting for it to finish.
+    /// Aborts a task with the specified task ID. This will immediately terminate the task with minimal waiting for it to finish,
+    /// and remove it from the queue if it is waiting.
     /// </summary>
     /// <param name="taskid">The ID of the task to abort.</param>
     Task AbortTaskAsync(long taskid);
@@ -62,4 +64,11 @@ public interface ITaskQueueService
     /// </summary>
     /// <param name="abort">If true, the running task is aborted; otherwise, it is stopped after the current file.</param>
     Task StopAllTasksAsync(bool abort);
+
+    /// <summary>
+    /// Moves a task that waits in the queue to another place in the queue.
+    /// </summary>
+    /// <param name="taskid">The ID of the task to move.</param>
+    /// <param name="position">The place to move it to among the waiting tasks, where 0 runs next; a place past the end moves it last.</param>
+    void MoveTask(long taskid, int position);
 }

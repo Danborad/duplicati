@@ -244,6 +244,12 @@ public class ControllerRpcProxy : IController, IDisposable, IControllerRpcCallba
         // the user started rather than the commandline engine it runs in
         psi.Environment[Library.AutoUpdater.PackageHelper.ENTRY_ASSEMBLY_ENV_NAME] = Library.AutoUpdater.PackageHelper.EntryAssemblyName;
 
+        // The controller connects through the proxy that the server was started with
+        Library.Utility.HttpProxySettings.CopyToEnvironment(psi.Environment);
+
+        // The controller sends the AuthID, so it gets the OAuth servers that the server was started with
+        Library.Utility.OAuthServerAllowList.CopyToEnvironment(psi.Environment);
+
         var process = new Process { StartInfo = psi, EnableRaisingEvents = true };
         process.Exited += OnProcessExited;
         if (!process.Start())
@@ -686,8 +692,8 @@ public class ControllerRpcProxy : IController, IDisposable, IControllerRpcCallba
         => await InvokeAsync<IListFilesetResults>(nameof(IController.ListFilesetsAsync)).ConfigureAwait(false);
 
     /// <inheritdoc />
-    public async Task<IListFolderResults> ListFolderAsync(string[]? folders, long offset, long limit, bool extendedData)
-        => await InvokeAsync<IListFolderResults>(nameof(IController.ListFolderAsync), folders, offset, limit, extendedData).ConfigureAwait(false);
+    public async Task<IListFolderResults> ListFolderAsync(string[]? folders, long offset, long limit, bool extendedData, bool pageRoots = false)
+        => await InvokeAsync<IListFolderResults>(nameof(IController.ListFolderAsync), folders, offset, limit, extendedData, pageRoots).ConfigureAwait(false);
 
     /// <inheritdoc />
     public async Task<IListFileVersionsResults> ListFileVersionsAsync(string[]? files, long offset, long limit)

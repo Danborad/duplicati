@@ -968,7 +968,7 @@ namespace Duplicati.Library.Main.Database.Local
         /// <returns>The target paths of the mapped files, and the paths of the files that have no recorded local path</returns>
         public async Task<(List<string> MappedFiles, List<string> UnmappedFiles)> MapVirtualEntriesToOriginalPathsAsync(string mountedPath, string originalPathMetadataKey, CancellationToken token)
         {
-            const string belowMount = @"LOWER(SUBSTR(""Path"", 1, @MountLength)) = LOWER(@Mount)";
+            const string belowMount = @"LOWER(SUBSTR(""Path"", 1, LENGTH(@Mount))) = LOWER(@Mount)";
 
             // An entry with no recorded local path gets an empty target path,
             // as without an override the target path is computed from "Path"
@@ -984,8 +984,7 @@ namespace Duplicati.Library.Main.Database.Local
             ")
                 .SetTransaction(m_rtr)
                 .SetParameterValue("@JsonPath", $"$.\"{originalPathMetadataKey}\"")
-                .SetParameterValue("@Mount", mountedPath)
-                .SetParameterValue("@MountLength", mountedPath.Length);
+                .SetParameterValue("@Mount", mountedPath);
             await cmd.ExecuteNonQueryAsync(true, token).ConfigureAwait(false);
 
             await cmd.SetCommandAndParameters($@"
@@ -995,7 +994,6 @@ namespace Duplicati.Library.Main.Database.Local
                 AND ""BlocksetID"" = @FolderBlocksetId
             ")
                 .SetParameterValue("@Mount", mountedPath)
-                .SetParameterValue("@MountLength", mountedPath.Length)
                 .SetParameterValue("@FolderBlocksetId", FOLDER_BLOCKSET_ID)
                 .ExecuteNonQueryAsync(true, token)
                 .ConfigureAwait(false);
@@ -1009,7 +1007,6 @@ namespace Duplicati.Library.Main.Database.Local
                 AND ""BlocksetID"" != @FolderBlocksetId
             ")
                 .SetParameterValue("@Mount", mountedPath)
-                .SetParameterValue("@MountLength", mountedPath.Length)
                 .SetParameterValue("@FolderBlocksetId", FOLDER_BLOCKSET_ID);
 
             await using var rd = await cmd.ExecuteReaderAsync(true, token).ConfigureAwait(false);
@@ -1039,12 +1036,11 @@ namespace Duplicati.Library.Main.Database.Local
                 SELECT ""t"".""Path"", ""t"".""TargetPath"", json_extract(""md"".""Content"", @JsonPath), ""t"".""BlocksetID""
                 FROM ""{m_tempfiletable}"" ""t""
                 LEFT JOIN ""Metadataset"" ""md"" ON ""md"".""ID"" = ""t"".""MetadataID""
-                WHERE LOWER(SUBSTR(""t"".""Path"", 1, @MountLength)) = LOWER(@Mount)
+                WHERE LOWER(SUBSTR(""t"".""Path"", 1, LENGTH(@Mount))) = LOWER(@Mount)
             ")
                 .SetTransaction(m_rtr)
                 .SetParameterValue("@JsonPath", $"$.\"{originalPathMetadataKey}\"")
-                .SetParameterValue("@Mount", mountedPath)
-                .SetParameterValue("@MountLength", mountedPath.Length);
+                .SetParameterValue("@Mount", mountedPath);
 
             var result = new List<Interface.RestoredVirtualEntry>();
             await using var rd = await cmd.ExecuteReaderAsync(true, token).ConfigureAwait(false);
@@ -1078,14 +1074,13 @@ namespace Duplicati.Library.Main.Database.Local
                 JOIN ""FilesetEntry"" ""fe"" ON ""fe"".""FileID"" = ""f"".""ID""
                 JOIN ""Metadataset"" ""md"" ON ""md"".""ID"" = ""f"".""MetadataID""
                 WHERE ""fe"".""FilesetID"" = @FilesetId
-                AND LOWER(SUBSTR(""f"".""Path"", 1, @MountLength)) = LOWER(@Mount)
+                AND LOWER(SUBSTR(""f"".""Path"", 1, LENGTH(@Mount))) = LOWER(@Mount)
                 AND json_extract(""md"".""Content"", @JsonPath) IS NOT NULL
             ")
                 .SetTransaction(m_rtr)
                 .SetParameterValue("@FilesetId", m_restoreFilesetId)
                 .SetParameterValue("@JsonPath", $"$.\"{originalPathMetadataKey}\"")
-                .SetParameterValue("@Mount", mountedPath)
-                .SetParameterValue("@MountLength", mountedPath.Length);
+                .SetParameterValue("@Mount", mountedPath);
 
             var result = new List<string>();
             await using var rd = await cmd.ExecuteReaderAsync(true, token).ConfigureAwait(false);
@@ -1106,11 +1101,10 @@ namespace Duplicati.Library.Main.Database.Local
             await using var cmd = m_connection.CreateCommand($@"
                 SELECT COUNT(*)
                 FROM ""{m_tempfiletable}""
-                WHERE LOWER(SUBSTR(""Path"", 1, @Length)) = LOWER(@Path)
+                WHERE LOWER(SUBSTR(""Path"", 1, LENGTH(@Path))) = LOWER(@Path)
             ")
                 .SetTransaction(m_rtr)
-                .SetParameterValue("@Path", path)
-                .SetParameterValue("@Length", path.Length);
+                .SetParameterValue("@Path", path);
 
             return await cmd.ExecuteScalarInt64Async(0, token).ConfigureAwait(false);
         }
@@ -1171,14 +1165,13 @@ namespace Duplicati.Library.Main.Database.Local
             cmd.SetCommandAndParameters($@"
                 SELECT COUNT(*)
                 FROM ""{m_tempfiletable}""
-                WHERE SUBSTR(""Path"", 1, @PrefixLength) = @Prefix
+                WHERE SUBSTR(""Path"", 1, LENGTH(@Prefix)) = @Prefix
             ");
 
             while (filecount != foundfiles && maxpath.Length > 0)
             {
                 var mp = Util.AppendDirSeparator(maxpath, dirsep);
                 foundfiles = await cmd
-                    .SetParameterValue("@PrefixLength", mp.Length)
                     .SetParameterValue("@Prefix", mp)
                     .ExecuteScalarInt64Async(-1, token)
                     .ConfigureAwait(false);
@@ -1241,11 +1234,10 @@ namespace Duplicati.Library.Main.Database.Local
                     FROM ""File"" INNER JOIN ""FilesetEntry""
                         ON ""File"".""ID"" = ""FilesetEntry"".""FileID""
                     WHERE ""FilesetEntry"".""FilesetID"" = @FilesetId
-                        AND SUBSTR(""File"".""Path"", 1, @PrefixLength) <> @Prefix
+                        AND SUBSTR(""File"".""Path"", 1, LENGTH(@Prefix)) <> @Prefix
                     LIMIT 1
                 ")
                     .SetParameterValue("@FilesetId", filesetId)
-                    .SetParameterValue("@PrefixLength", folder.Length)
                     .SetParameterValue("@Prefix", folder)
                     .ExecuteScalarInt64Async(-1, token)
                     .ConfigureAwait(false);
@@ -1255,6 +1247,55 @@ namespace Duplicati.Library.Main.Database.Local
             }
 
             return false;
+        }
+
+        /// <summary>
+        /// Gets the blockset of the entry with the given path in the fileset that is restored.
+        /// The whole fileset is searched and not only the entries selected for the restore, so a
+        /// folder that holds the selected entries is found too. This is asked while files are
+        /// restored, when a symbolic link is met on the way to a path that is to be written.
+        /// </summary>
+        /// <param name="path">The path as it is in the backup; the path of a folder ends with a directory separator.</param>
+        /// <param name="token">A cancellation token to monitor for cancellation requests.</param>
+        /// <returns>A task that, when awaited, returns the blockset ID of the entry, which is <see cref="LocalDatabase.FOLDER_BLOCKSET_ID"/> for a folder and <see cref="LocalDatabase.SYMLINK_BLOCKSET_ID"/> for a symbolic link, or <c>null</c> if the fileset has no entry with the path.</returns>
+        public async Task<long?> GetRestoreFilesetEntryBlocksetAsync(string path, CancellationToken token)
+        {
+            if (m_restoreFilesetId < 0)
+                throw new InvalidOperationException("No fileset is selected for this restore.");
+            if (string.IsNullOrEmpty(path))
+                return null;
+
+            var split = SplitIntoPrefixAndName(path);
+
+            // This is called concurrently by the processes that restore files, so it is
+            // serialized like the other uses of the connection
+            await m_dbLock.WaitAsync(token).ConfigureAwait(false);
+            try
+            {
+                await using var cmd = m_connection.CreateCommand(@"
+                    SELECT ""FL"".""BlocksetID""
+                    FROM ""FileLookup"" ""FL""
+                    INNER JOIN ""PathPrefix"" ""PP""
+                        ON ""FL"".""PrefixID"" = ""PP"".""ID""
+                    INNER JOIN ""FilesetEntry"" ""FE""
+                        ON ""FE"".""FileID"" = ""FL"".""ID""
+                    WHERE ""PP"".""Prefix"" = @Prefix
+                        AND ""FL"".""Path"" = @Name
+                        AND ""FE"".""FilesetID"" = @FilesetId
+                    LIMIT 1
+                ")
+                    .SetTransaction(m_rtr)
+                    .SetParameterValue("@Prefix", split.Key)
+                    .SetParameterValue("@Name", split.Value)
+                    .SetParameterValue("@FilesetId", m_restoreFilesetId);
+
+                var blocksetId = await cmd.ExecuteScalarInt64Async(writeLog: false, long.MinValue, token).ConfigureAwait(false);
+                return blocksetId == long.MinValue ? null : blocksetId;
+            }
+            finally
+            {
+                m_dbLock.Release();
+            }
         }
 
         /// <summary>
@@ -1281,10 +1322,21 @@ namespace Duplicati.Library.Main.Database.Local
                 ? Util.AppendDirSeparator(System.IO.Path.GetPathRoot(Library.Utility.TempFolder.SystemTempPath) ?? "").Replace("\\", "/")
                 : "";
 
-            var expression = GetTargetPathExpression(dirsep, largest_prefix, destination, restoreOnUnix, restoreOnWindows, windowsRoot);
-
             await using var cmd = m_connection.CreateCommand()
                 .SetTransaction(m_rtr);
+
+            // The length is computed by SQLite, as it counts characters where a .NET string counts UTF-16 units.
+            // It is computed here and not in the expression, as the prefix would have to be a literal there,
+            // and a path can hold characters that are not accepted in the command text, such as '?'
+            var prefixLength = string.IsNullOrEmpty(largest_prefix)
+                ? 0
+                : await cmd.SetCommandAndParameters(@"SELECT LENGTH(@Prefix)")
+                    .SetParameterValue("@Prefix", Util.AppendDirSeparator(largest_prefix, dirsep))
+                    .ExecuteScalarInt64Async(0, token)
+                    .ConfigureAwait(false);
+
+            var expression = GetTargetPathExpression(dirsep, prefixLength, destination, restoreOnUnix, restoreOnWindows, windowsRoot);
+
             await cmd.ExecuteNonQueryAsync($@"
                 ALTER TABLE ""{m_tempfiletable}""
                 ADD COLUMN ""TargetPath"" TEXT
@@ -1299,13 +1351,13 @@ namespace Duplicati.Library.Main.Database.Local
         /// Gets the SQL expression that computes the target path of a file from its <c>"Path"</c>.
         /// </summary>
         /// <param name="dirsep">The directory separator of the backed up paths.</param>
-        /// <param name="largest_prefix">The prefix to remove from the paths, or empty to keep the full paths.</param>
+        /// <param name="prefixLength">The length of the prefix to remove from the paths, including its trailing directory separator and in characters as SQLite counts them, or zero to keep the full paths.</param>
         /// <param name="destination">The folder to restore to, or empty to restore to the original location.</param>
         /// <param name="restoreOnUnix">Whether the restore runs on Linux or macOS.</param>
         /// <param name="restoreOnWindows">Whether the restore runs on Windows.</param>
         /// <param name="windowsRoot">The root to restore Linux paths to on Windows, when there is no destination.</param>
         /// <returns>The SQL expression.</returns>
-        internal static string GetTargetPathExpression(string dirsep, string largest_prefix, string destination, bool restoreOnUnix, bool restoreOnWindows, string windowsRoot)
+        internal static string GetTargetPathExpression(string dirsep, long prefixLength, string destination, bool restoreOnUnix, bool restoreOnWindows, string windowsRoot)
         {
             const string path = @"""Path""";
             string expression;
@@ -1333,7 +1385,7 @@ namespace Duplicati.Library.Main.Database.Local
                     expression = path;
                 }
             }
-            else if (string.IsNullOrEmpty(largest_prefix))
+            else if (prefixLength <= 0)
             {
                 //Special case, restoring to new folder, but files are from different drives (no shared root on Windows)
 
@@ -1346,7 +1398,7 @@ namespace Duplicati.Library.Main.Database.Local
             }
             else
             {
-                expression = $@"SUBSTR({path}, {Util.AppendDirSeparator(largest_prefix, dirsep).Length + 1})";
+                expression = $@"SUBSTR({path}, {Library.Utility.Utility.FormatInvariantValue(prefixLength + 1)})";
             }
 
             // Cross-os path remapping support

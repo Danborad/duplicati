@@ -405,6 +405,18 @@ namespace Duplicati.Server.Database
                 : value.Length > 3 && value.All(c => c == '*');
 
         /// <summary>
+        /// Replaces the value of an option that holds a secret with the password placeholder.
+        /// An empty value is kept, as there is no secret to hide and no stored value to restore.
+        /// </summary>
+        /// <param name="name">The name of the option, with or without leading dashes.</param>
+        /// <param name="value">The value of the option.</param>
+        /// <returns>The placeholder if the option holds a secret; otherwise the value.</returns>
+        public static string? MaskPasswordOption(string? name, string? value)
+            => !string.IsNullOrEmpty(name) && !string.IsNullOrEmpty(value) && PasswordFieldNames.Contains(name)
+                ? PASSWORD_PLACEHOLDER
+                : value;
+
+        /// <summary>
         /// Regular expression to match a URL password mask (3 or more asterisks or %2A)
         /// </summary>
         private static Regex UrlPasswordMaskRegex = new Regex(@"(\*|%2A){3,}", RegexOptions.Compiled | RegexOptions.IgnoreCase);
@@ -489,9 +501,8 @@ namespace Duplicati.Server.Database
                 provider?.GetRequiredService<EventPollNotify>()?.SignalNewEvent();
                 provider?.GetRequiredService<EventPollNotify>()?.SignalServerSettingsUpdated();
                 // If throttle options were changed, update now
-                var currentTask = provider?.GetRequiredService<IQueueRunnerService>()?.GetCurrentTask();
-                if (currentTask != null)
-                    _ = currentTask.UpdateThrottleSpeedsAsync(ApplicationSettings.UploadSpeedLimit, ApplicationSettings.DownloadSpeedLimit);
+                foreach (var task in provider?.GetRequiredService<IQueueRunnerService>()?.GetActiveTasks() ?? [])
+                    _ = task.UpdateThrottleSpeedsAsync(ApplicationSettings.UploadSpeedLimit, ApplicationSettings.DownloadSpeedLimit);
                 provider?.GetRequiredService<LiveControls>()?.UpdatePowerModeProvider();
             }
 
@@ -608,8 +619,9 @@ namespace Duplicati.Server.Database
                         Enabled = ConvertToBoolean(rd, 7),
                         RunAfterBackupID = ConvertToString(rd, 8),
                         RunAfterCondition = Library.Utility.Utility.ParseEnum(ConvertToString(rd, 9), Serialization.RunAfterCondition.Success),
+                        ConnectionStringID = ConvertToInt64(rd, 10),
                     },
-                    cmd => cmd.SetCommandAndParameters(@"SELECT ""ID"", ""Name"", ""Description"", ""Tags"", ""TargetURL"", ""DBPath"", ""OperationType"", ""Enabled"", ""RunAfterBackupID"", ""RunAfterCondition"" FROM ""Backup"" WHERE ID = @Id")
+                    cmd => cmd.SetCommandAndParameters(@"SELECT ""ID"", ""Name"", ""Description"", ""Tags"", ""TargetURL"", ""DBPath"", ""OperationType"", ""Enabled"", ""RunAfterBackupID"", ""RunAfterCondition"", ""ConnectionStringID"" FROM ""Backup"" WHERE ID = @Id")
                         .SetParameterValue("@Id", id))
                     .FirstOrDefault();
 
@@ -692,7 +704,30 @@ namespace Duplicati.Server.Database
 
         public void AddOrUpdateBackupAndSchedule(IBackup item, ISchedule? schedule)
         {
+            // Checked here as well as in ValidateBackup, as not every caller validates first
+            Library.Utility.OAuthServerAllowList.RequireAllowed(FindDisallowedOAuthServer(item));
             AddOrUpdateBackup(item, true, schedule);
+        }
+
+        /// <summary>
+        /// Finds an OAuth server in a backup that the server was not started with.
+        /// The destinations, the sources and the options can all name one.
+        /// </summary>
+        /// <param name="item">The backup to check</param>
+        /// <returns>The OAuth server that is not allowed, or null</returns>
+        private static string? FindDisallowedOAuthServer(IBackup item)
+        {
+            return Library.Utility.OAuthServerAllowList.FindDisallowedInUrl(item.TargetURL)
+                ?? item.AdditionalTargetURLs?
+                    .Select(x => Library.Utility.OAuthServerAllowList.FindDisallowedInUrl(x.TargetUrl))
+                    .FirstOrDefault(x => x != null)
+                ?? item.Sources?
+                    .Where(SourceMasking.IsSpecialSource)
+                    .Select(x => Library.Utility.OAuthServerAllowList.FindDisallowedInUrl(SourceMasking.ExtractUrl(x)))
+                    .FirstOrDefault(x => x != null)
+                ?? (item.Settings == null
+                    ? null
+                    : Library.Utility.OAuthServerAllowList.FindDisallowedInOptions(item.Settings.Select(x => new KeyValuePair<string, string?>(x.Name, x.Value))));
         }
 
         public string? ValidateBackup(IBackup item, ISchedule? schedule)
@@ -702,6 +737,9 @@ namespace Duplicati.Server.Database
 
             if (string.IsNullOrWhiteSpace(item.TargetURL))
                 return "Missing a target";
+
+            if (FindDisallowedOAuthServer(item) is { } disallowedOAuthServer)
+                return Library.Utility.OAuthServerAllowList.GetNotAllowedMessage(disallowedOAuthServer);
 
             if (UrlContainsPasswordPlaceholder(item.TargetURL))
                 return "TargetURL is password placeholder value";
@@ -980,6 +1018,59 @@ namespace Duplicati.Server.Database
         }
 
         /// <summary>
+        /// Updates the target URL of one or more stored backups in a single transaction
+        /// without modifying their schedules or other fields.
+        /// </summary>
+        /// <param name="updates">The backup and new target URL pairs to save</param>
+        public void UpdateBackupTargetUrls(IEnumerable<(IBackup Backup, string TargetUrl)> updates)
+        {
+            var list = updates.ToList();
+            if (list.Count == 0)
+                return;
+
+            var parsed = new List<(IBackup Backup, long Id, string TargetUrl)>(list.Count);
+            foreach (var (backup, targetUrl) in list)
+            {
+                if (backup.IsTemporary || !long.TryParse(backup.ID, NumberStyles.Integer, CultureInfo.InvariantCulture, out var id) || id <= 0)
+                    throw new InvalidOperationException($"Cannot update target URL for backup {backup.ID}");
+                if (UrlContainsPasswordPlaceholder(targetUrl))
+                    throw new Exception("Attempted to save a backup with the password placeholder");
+                Library.Utility.OAuthServerAllowList.RequireAllowedInUrl(targetUrl);
+
+                parsed.Add((backup, id, targetUrl));
+            }
+
+            lock (m_lock)
+            {
+                using (var tr = m_connection.BeginTransaction())
+                {
+                    using (var cmd = m_connection.CreateCommand(tr, @"UPDATE ""Backup"" SET ""TargetURL""= @TargetUrl WHERE ""ID""= @Id"))
+                    {
+                        foreach (var (_, id, targetUrl) in parsed)
+                        {
+                            var updated = cmd.SetParameterValue("@TargetUrl", m_encryptSensitiveFields ? EncryptedFieldHelper.Encrypt(targetUrl, m_key) : targetUrl)
+                                .SetParameterValue("@Id", id)
+                                .ExecuteNonQuery();
+                            if (updated != 1)
+                                throw new InvalidOperationException($"Backup {id} not found");
+                        }
+                    }
+
+                    tr.Commit();
+                    m_notificationUpdateService?.IncrementLastDataUpdateId();
+                    m_eventPollNotifyer?.SignalNewEvent();
+                    m_eventPollNotifyer?.SignalBackupListUpdate();
+                }
+            }
+
+            foreach (var (backup, _, targetUrl) in parsed)
+            {
+                backup.TargetURL = targetUrl;
+                OnBackupChanged(backup.ID);
+            }
+        }
+
+        /// <summary>
         /// Gets the IDs of all stored backups that are disabled
         /// </summary>
         /// <returns>The IDs of the disabled backups</returns>
@@ -1027,9 +1118,9 @@ namespace Duplicati.Server.Database
                         cmd =>
                         {
                             if (update)
-                                cmd.SetCommandAndParameters(@"UPDATE ""Backup"" SET ""Name""=@Name, ""Description""=@Description, ""Tags""=@Tags, ""TargetURL""=@TargetUrl, ""OperationType""=@OperationType, ""Enabled""=@Enabled, ""RunAfterBackupID""=@RunAfterBackupID, ""RunAfterCondition""=@RunAfterCondition WHERE ""ID""=@Id");
+                                cmd.SetCommandAndParameters(@"UPDATE ""Backup"" SET ""Name""=@Name, ""Description""=@Description, ""Tags""=@Tags, ""TargetURL""=@TargetUrl, ""OperationType""=@OperationType, ""Enabled""=@Enabled, ""RunAfterBackupID""=@RunAfterBackupID, ""RunAfterCondition""=@RunAfterCondition, ""ConnectionStringID""=@ConnectionStringID WHERE ""ID""=@Id");
                             else
-                                cmd.SetCommandAndParameters(@"INSERT INTO ""Backup"" (""Name"", ""ExternalID"", ""Description"", ""Tags"", ""TargetURL"", ""DBPath"", ""OperationType"", ""Enabled"", ""RunAfterBackupID"", ""RunAfterCondition"") VALUES (@Name,@ExternalID,@Description,@Tags,@TargetUrl,@DbPath,@OperationType,@Enabled,@RunAfterBackupID,@RunAfterCondition)");
+                                cmd.SetCommandAndParameters(@"INSERT INTO ""Backup"" (""Name"", ""ExternalID"", ""Description"", ""Tags"", ""TargetURL"", ""DBPath"", ""OperationType"", ""Enabled"", ""RunAfterBackupID"", ""RunAfterCondition"", ""ConnectionStringID"") VALUES (@Name,@ExternalID,@Description,@Tags,@TargetUrl,@DbPath,@OperationType,@Enabled,@RunAfterBackupID,@RunAfterCondition,@ConnectionStringID)");
                         },
                         (cmd, n) =>
                         {
@@ -1045,7 +1136,8 @@ namespace Duplicati.Server.Database
                                 .SetParameterValue("@OperationType", n.OperationType.ToString())
                                 .SetParameterValue("@Enabled", n.Enabled ? 1 : 0)
                                 .SetParameterValue("@RunAfterBackupID", string.IsNullOrWhiteSpace(n.RunAfterBackupID) ? null : long.Parse(n.RunAfterBackupID, CultureInfo.InvariantCulture))
-                                .SetParameterValue("@RunAfterCondition", n.RunAfterCondition.ToString());
+                                .SetParameterValue("@RunAfterCondition", n.RunAfterCondition.ToString())
+                                .SetParameterValue("@ConnectionStringID", n.ConnectionStringID);
 
                             if (update)
                                 cmd.SetParameterValue("@Id", item.ID);
@@ -1255,8 +1347,9 @@ namespace Duplicati.Server.Database
                             Enabled = ConvertToBoolean(rd, 8),
                             RunAfterBackupID = ConvertToString(rd, 9),
                             RunAfterCondition = Library.Utility.Utility.ParseEnum(ConvertToString(rd, 10), Serialization.RunAfterCondition.Success),
+                            ConnectionStringID = ConvertToInt64(rd, 11),
                         },
-                        cmd => cmd.SetCommandAndParameters(@"SELECT ""ID"", ""Name"", ""ExternalID"", ""Description"", ""Tags"", ""TargetURL"", ""DBPath"", ""OperationType"", ""Enabled"", ""RunAfterBackupID"", ""RunAfterCondition"" FROM ""Backup"" "))
+                        cmd => cmd.SetCommandAndParameters(@"SELECT ""ID"", ""Name"", ""ExternalID"", ""Description"", ""Tags"", ""TargetURL"", ""DBPath"", ""OperationType"", ""Enabled"", ""RunAfterBackupID"", ""RunAfterCondition"", ""ConnectionStringID"" FROM ""Backup"" "))
                         .ToArray();
 
                     foreach (var n in lst)
@@ -1298,7 +1391,21 @@ namespace Duplicati.Server.Database
         public ISetting[] Settings
         {
             get { return GetSettings(ANY_BACKUP_ID); }
-            set { SetSettings(value, ANY_BACKUP_ID); }
+            set
+            {
+                // Only a value that changes is checked, so an installation that already
+                // holds a server that is not allowed can still change other options.
+                // The stored server is refused when an AuthID would be sent to it.
+                var stored = GetSettings(ANY_BACKUP_ID)
+                    .Where(x => Library.Utility.OAuthServerAllowList.IsOAuthUrlOption(x.Name))
+                    .Select(x => x.Value)
+                    .ToHashSet();
+                Library.Utility.OAuthServerAllowList.RequireAllowed(
+                    Library.Utility.OAuthServerAllowList.FindDisallowedInOptions(
+                        value.Where(x => !stored.Contains(x.Value)).Select(x => new KeyValuePair<string, string?>(x.Name, x.Value))));
+
+                SetSettings(value, ANY_BACKUP_ID);
+            }
         }
 
         public INotification[] GetNotifications()
@@ -1960,6 +2067,7 @@ namespace Duplicati.Server.Database
                 cs.UpdatedAt = DateTime.UtcNow;
                 if (UrlContainsPasswordPlaceholder(cs.BaseUrl))
                     throw new ArgumentException("Connection string base URL contains password placeholder");
+                Library.Utility.OAuthServerAllowList.RequireAllowedInUrl(cs.BaseUrl);
 
                 var encryptedUrl = m_encryptSensitiveFields ? EncryptedFieldHelper.Encrypt(cs.BaseUrl, m_key) : cs.BaseUrl;
 
@@ -1984,6 +2092,7 @@ namespace Duplicati.Server.Database
                 cs.UpdatedAt = DateTime.UtcNow;
                 if (UrlContainsPasswordPlaceholder(cs.BaseUrl))
                     throw new ArgumentException("Connection string base URL contains password placeholder");
+                Library.Utility.OAuthServerAllowList.RequireAllowedInUrl(cs.BaseUrl);
 
                 var encryptedUrl = m_encryptSensitiveFields ? EncryptedFieldHelper.Encrypt(cs.BaseUrl, m_key) : cs.BaseUrl;
 

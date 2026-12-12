@@ -55,6 +55,7 @@ namespace Duplicati.Server.Database
         public static class CONST
         {
             public const string STARTUP_DELAY = "startup-delay";
+            public const string PAUSE_SCHEDULE = "pause-schedule";
             public const string DOWNLOAD_SPEED_LIMIT = "max-download-speed";
             public const string UPLOAD_SPEED_LIMIT = "max-upload-speed";
             [GuardedInput]
@@ -120,6 +121,10 @@ namespace Duplicati.Server.Database
             public const string DISABLE_API_EXTENSIONS = "disable-api-extensions";
             public const string POWER_MODE_PROVIDER = "power-mode-provider";
             public const string DISABLE_CONSOLE_CONTROL = "disable-console-control";
+            /// <summary>
+            /// Installs an update found by the update check without asking, once no task is running
+            /// </summary>
+            public const string AUTO_INSTALL_UPDATES = "auto-install-updates";
             public const string REMOTE_CONTROL_DASHBOARD_URL = "remote-control-dashboard-url";
             [GuardedInput]
             public const string REMOTE_CONTROL_STORAGE_API_ID = "remote-control-storage-api-id";
@@ -248,6 +253,16 @@ namespace Duplicati.Server.Database
             set => SetAndSaveSetting(CONST.STARTUP_DELAY, value);
         }
 
+        /// <summary>
+        /// The windows the server pauses in, separated with semicolons, such as
+        /// <c>Mon-Fri 08:00-18:00;Sat,Sun 10:00-12:00</c>, or null for none
+        /// </summary>
+        public string? PauseSchedule
+        {
+            get => settings[CONST.PAUSE_SCHEDULE];
+            set => SetAndSaveSetting(CONST.PAUSE_SCHEDULE, value);
+        }
+
         public DateTime? PausedUntil
         {
             get
@@ -352,7 +367,8 @@ namespace Duplicati.Server.Database
         }
 
         /// <summary>
-        /// Verifies a password against the stored PBKDF configuration
+        /// Verifies a password against the stored PBKDF configuration.
+        /// A correct password that is stored with a weaker configuration than the current one is stored again with the current one.
         /// </summary>
         public bool VerifyWebserverPassword(string password)
         {
@@ -363,7 +379,30 @@ namespace Duplicati.Server.Database
             var cfg = JsonSerializer.Deserialize<PbkdfConfig>(config)
                 ?? throw new Exception("Unable to deserialize PBKDF configuration");
 
-            return cfg.VerifyPassword(LegacyPreparePassword(password));
+            var prepared = LegacyPreparePassword(password);
+            if (!cfg.VerifyPassword(prepared))
+                return false;
+
+            if (cfg.IsWeakerThanCurrent)
+            {
+                // The legacy salt is kept, so the stored hash is still made from the prepared password
+                var upgraded = JsonSerializer.Serialize(PbkdfConfig.CreatePBKDF2(prepared));
+                var replaced = false;
+                lock (databaseConnection.m_lock)
+                {
+                    // Not replaced if the password was changed while the new hash was calculated
+                    if (settings[CONST.PBKDF_CONFIG] == config)
+                    {
+                        settings[CONST.PBKDF_CONFIG] = upgraded;
+                        replaced = true;
+                    }
+                }
+
+                if (replaced)
+                    SaveSettings();
+            }
+
+            return true;
         }
 
         /// <summary>
@@ -744,6 +783,15 @@ namespace Duplicati.Server.Database
         {
             get => Utility.ParseBool(settings[CONST.DISABLE_CONSOLE_CONTROL], false);
             set => SetAndSaveSetting(CONST.DISABLE_CONSOLE_CONTROL, value.ToString());
+        }
+
+        /// <summary>
+        /// Whether an update found by the update check is installed without asking, once no task is running
+        /// </summary>
+        public bool AutoInstallUpdates
+        {
+            get => Utility.ParseBool(settings[CONST.AUTO_INSTALL_UPDATES], false);
+            set => SetAndSaveSetting(CONST.AUTO_INSTALL_UPDATES, value.ToString());
         }
 
 

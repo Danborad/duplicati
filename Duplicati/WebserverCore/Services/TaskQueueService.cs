@@ -138,6 +138,16 @@ public class TaskQueueService(IQueueRunnerService queueRunnerService) : ITaskQue
     }
 
     /// <inheritdoc/>
+    public void MoveTask(long taskid, int position)
+    {
+        if (position < 0)
+            throw new BadRequestException("The position cannot be negative");
+
+        // The running task, or one that has finished, is not in the queue and cannot move
+        if (!queueRunnerService.MoveWaitingTask(taskid, position))
+            throw new NotFoundException("No such task waits in the queue");
+    }
+
     public Task StopTaskAsync(long taskid)
         => StopOrAbortTaskAsync(taskid, false);
 
@@ -170,6 +180,11 @@ public class TaskQueueService(IQueueRunnerService queueRunnerService) : ITaskQue
     /// <param name="abort">If true, the task will be aborted; otherwise, it will be stopped gracefully.</param>
     private async Task StopOrAbortTaskAsync(long taskid, bool abort)
     {
+        // A task that waits in the queue has not started, so stopping it takes it out of the
+        // queue. One that has started since is not in the queue, and is stopped below.
+        if (queueRunnerService.GetCurrentTask()?.TaskID != taskid && await queueRunnerService.RemoveWaitingTaskAsync(taskid).ConfigureAwait(false))
+            return;
+
         var task = queueRunnerService.GetCurrentTask();
         var tasks = queueRunnerService.GetCurrentTasks();
 

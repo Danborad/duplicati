@@ -457,6 +457,8 @@ public class ListFileVersionWrapper : IListFileVersion
     public bool IsDirectory => _dto.IsDirectory;
     public bool IsSymlink => _dto.IsSymlink;
     public DateTime LastModified => _dto.LastModified;
+    public string Hash => _dto.Hash;
+    public string MetadataHash => _dto.MetadataHash;
 }
 
 /// <summary>
@@ -493,6 +495,8 @@ public class SearchFileVersionWrapper : ISearchFileVersion
     public bool IsDirectory => _dto.IsDirectory;
     public bool IsSymlink => _dto.IsSymlink;
     public DateTime LastModified => _dto.LastModified;
+    public string Hash => _dto.Hash;
+    public string MetadataHash => _dto.MetadataHash;
     public Range MatchedPathRange => _dto.MatchedPathRange?.ToRange() ?? default;
     public Dictionary<string, string> Metadata => _dto.Metadata;
 }
@@ -626,6 +630,20 @@ public class TestFilterResultsWrapper : BasicResultsWrapper, ITestFilterResults
 
     public long FileSize { get => _dto.FileSize; set => throw new InvalidOperationException("Cannot set property on wrapper"); }
     public long FileCount { get => _dto.FileCount; set => throw new InvalidOperationException("Cannot set property on wrapper"); }
+    public IEnumerable<IFileExtensionSummary> FileExtensions =>
+        _dto.FileExtensions?.Select(x => new FileExtensionSummaryWrapper(x)) ?? Enumerable.Empty<IFileExtensionSummary>();
+}
+
+/// <summary>
+/// Wrapper for the files with one extension that test-filters counted
+/// </summary>
+public class FileExtensionSummaryWrapper : IFileExtensionSummary
+{
+    private readonly FileExtensionSummaryDto _dto;
+    public FileExtensionSummaryWrapper(FileExtensionSummaryDto dto) { _dto = dto ?? throw new ArgumentNullException(nameof(dto)); }
+    public string Extension => _dto.Extension;
+    public long FileCount => _dto.FileCount;
+    public long FileSize => _dto.FileSize;
 }
 
 /// <summary>

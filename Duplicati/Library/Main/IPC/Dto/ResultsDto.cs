@@ -797,7 +797,9 @@ public class ListFileVersionsResultsDto : BasicResultsDto
                     Size = i.Size,
                     IsDirectory = i.IsDirectory,
                     IsSymlink = i.IsSymlink,
-                    LastModified = i.LastModified
+                    LastModified = i.LastModified,
+                    Hash = i.Hash,
+                    MetadataHash = i.MetadataHash
                 }).ToList() ?? new List<ListFileVersionDto>()
             };
         }
@@ -830,6 +832,8 @@ public class ListFileVersionDto
     public bool IsDirectory { get; set; }
     public bool IsSymlink { get; set; }
     public DateTime LastModified { get; set; }
+    public string Hash { get; set; }
+    public string MetadataHash { get; set; }
 
     public static ListFileVersionDto FromResult(IListFileVersion result)
     {
@@ -842,7 +846,9 @@ public class ListFileVersionDto
             Size = result.Size,
             IsDirectory = result.IsDirectory,
             IsSymlink = result.IsSymlink,
-            LastModified = result.LastModified
+            LastModified = result.LastModified,
+            Hash = result.Hash,
+            MetadataHash = result.MetadataHash
         };
     }
 }
@@ -903,6 +909,8 @@ public class SearchFileVersionDto : ListFileVersionDto
             IsDirectory = result.IsDirectory,
             IsSymlink = result.IsSymlink,
             LastModified = result.LastModified,
+            Hash = result.Hash,
+            MetadataHash = result.MetadataHash,
             MatchedPathRange = RangeDto.FromRange(result.MatchedPathRange),
             Metadata = result.Metadata
         };
@@ -1153,6 +1161,7 @@ public class TestFilterResultsDto : BasicResultsDto
 {
     public long FileSize { get; set; }
     public long FileCount { get; set; }
+    public List<FileExtensionSummaryDto> FileExtensions { get; set; } = new();
 
     public static TestFilterResultsDto FromResults(ITestFilterResults results)
     {
@@ -1168,7 +1177,30 @@ public class TestFilterResultsDto : BasicResultsDto
             ParsedResult = results.ParsedResult,
             Interrupted = results.Interrupted,
             FileSize = results.FileSize,
-            FileCount = results.FileCount
+            FileCount = results.FileCount,
+            FileExtensions = results.FileExtensions?.Select(FileExtensionSummaryDto.FromSummary).ToList() ?? new List<FileExtensionSummaryDto>()
+        };
+    }
+}
+
+/// <summary>
+/// DTO for the files with one extension that test-filters counted
+/// </summary>
+[Serializable]
+public class FileExtensionSummaryDto
+{
+    public string Extension { get; set; }
+    public long FileCount { get; set; }
+    public long FileSize { get; set; }
+
+    public static FileExtensionSummaryDto FromSummary(IFileExtensionSummary summary)
+    {
+        if (summary == null) return null;
+        return new FileExtensionSummaryDto
+        {
+            Extension = summary.Extension,
+            FileCount = summary.FileCount,
+            FileSize = summary.FileSize
         };
     }
 }

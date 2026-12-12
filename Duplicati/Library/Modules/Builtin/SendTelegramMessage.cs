@@ -43,6 +43,11 @@ public class SendTelegramMessage : ReportHelper
     /// </summary>
     private static readonly TimeSpan REQUEST_TIMEOUT = TimeSpan.FromSeconds(10);
 
+    /// <summary>
+    /// The timeout for each request to Telegram; replaced by tests
+    /// </summary>
+    internal TimeSpan RequestTimeout { get; set; } = REQUEST_TIMEOUT;
+
     #region Option names
     /// <summary>
     /// Option used to specify Telegram bot ID
@@ -132,6 +137,9 @@ public class SendTelegramMessage : ReportHelper
     /// The module key, used to activate or deactivate the module on the commandline
     /// </summary>
     public override string Key => "sendtelegram";
+
+    /// <inheritdoc />
+    public override IReadOnlyCollection<string> ActivatingOptions => [OPTION_CHANNEL];
 
     /// <summary>
     /// A localized string describing the module with a friendly name
@@ -232,7 +240,16 @@ public class SendTelegramMessage : ReportHelper
     /// </summary>
     /// <param name="subject">Header to add to message</param>
     /// <param name="body">Body of message</param>
-    protected override async void SendMessage(string subject, string body)
+    protected override void SendMessage(string subject, string body)
+        // The process may exit once the report module returns, so wait for the report to be sent
+        => SendMessageAsync(subject, body).Await();
+
+    /// <summary>
+    /// Sends the message to telegram, in as many parts as needed
+    /// </summary>
+    /// <param name="subject">Header to add to message</param>
+    /// <param name="body">Body of message</param>
+    private async Task SendMessageAsync(string subject, string body)
     {
         try
         {
@@ -245,9 +262,19 @@ public class SendTelegramMessage : ReportHelper
             // Split message into chunks if needed
             var messages = SplitMessage(body);
 
-            // Send all chunks sequentially
+            // Send all chunks sequentially. When Telegram does not answer in time, the
+            // remaining parts would wait just as long each, so they are not sent
             for (var i = 0; i < messages.Length; i++)
-                await SendMessageChunk(messages[i], i + 1, messages.Length).ConfigureAwait(false);
+            {
+                if (await SendMessageChunk(messages[i], i + 1, messages.Length).ConfigureAwait(false))
+                    continue;
+
+                if (i + 1 < messages.Length)
+                    Logging.Log.WriteWarningMessage(LOGTAG, "telegramSendError", null,
+                        "Telegram did not answer in time, so the remaining {0} of {1} parts were not sent",
+                        messages.Length - i - 1, messages.Length);
+                break;
+            }
         }
         catch (Exception e)
         {
@@ -288,7 +315,8 @@ public class SendTelegramMessage : ReportHelper
     /// <param name="message">body or partial body to send</param>
     /// <param name="partNumber">Part number</param>
     /// <param name="totalParts">Total parts in the original message</param>
-    private async Task SendMessageChunk(string message, int partNumber, int totalParts)
+    /// <returns>False if Telegram did not answer in time, true otherwise</returns>
+    private async Task<bool> SendMessageChunk(string message, int partNumber, int totalParts)
     {
         try
         {
@@ -311,7 +339,7 @@ public class SendTelegramMessage : ReportHelper
                 fields.Add(new("message_thread_id", m_topicId));
 
             using var timeoutToken = new CancellationTokenSource();
-            timeoutToken.CancelAfter(REQUEST_TIMEOUT);
+            timeoutToken.CancelAfter(RequestTimeout);
 
             using var client = HttpClientHelper.CreateClient();
             client.Timeout = Timeout.InfiniteTimeSpan;
@@ -324,11 +352,20 @@ public class SendTelegramMessage : ReportHelper
                     "Failed to send to telegram messages part {0}/{1}: {2}",
                     partNumber, totalParts, responseContent);
         }
+        catch (OperationCanceledException e)
+        {
+            Logging.Log.WriteWarningMessage(LOGTAG, "telegramSendError", e,
+                "Telegram did not answer part {0}/{1} within {2}",
+                partNumber, totalParts, RequestTimeout);
+            return false;
+        }
         catch (Exception e)
         {
             Logging.Log.WriteWarningMessage(LOGTAG, "telegramSendError", e,
                 "Failed to send to telegram messages part {0}/{1}: {2}",
                 partNumber, totalParts, e.Message);
         }
+
+        return true;
     }
 }

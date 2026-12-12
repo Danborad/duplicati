@@ -483,6 +483,14 @@ namespace Duplicati.Library.Main.Operation
                     paths.Add(mountPoint);
                 }
 
+            // In a container, the files of the host can include the container's own files,
+            // with the temporary files of this backup among them (#5992)
+            foreach (var folder in Backup.OtherFileSystems.GetMountPointsBelowSources(sources, Backup.ContainerOwnFolders.List()))
+            {
+                Logging.Log.WriteInformationMessage(LOGTAG, "ExcludingContainerOwnFolder", "Excluding the folder with this container's own files: {0}", folder);
+                paths.Add(folder);
+            }
+
             return paths;
         }
 
@@ -1036,7 +1044,7 @@ namespace Duplicati.Library.Main.Operation
         {
             var currentIsSmall = lastVolumeSize != -1 && lastVolumeSize <= m_options.SmallFileSize;
 
-            if (m_options.KeepTime.Ticks > 0 || m_options.KeepVersions != 0 || m_options.RetentionPolicy.Count > 0)
+            if (m_options.KeepTime.Ticks > 0 || m_options.KeepVersions != 0 || m_options.RetentionPolicy.Count > 0 || m_options.KeepSize > 0)
             {
                 m_result.OperationProgressUpdater.UpdatePhase(OperationPhase.Backup_Delete);
                 m_result.DeleteResults = new DeleteResults(m_result);

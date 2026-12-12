@@ -300,6 +300,15 @@ namespace Duplicati.Library.Interface
         /// The last modified time of the file version
         /// </summary>
         DateTime LastModified { get; }
+        /// <summary>
+        /// The hash of the file contents, or null if not reported, as for a folder or a symlink.
+        /// Two versions with the same hash and size have the same contents
+        /// </summary>
+        string Hash { get; }
+        /// <summary>
+        /// The hash of the entry metadata, or null if not reported
+        /// </summary>
+        string MetadataHash { get; }
     }
 
     /// <summary>
@@ -852,10 +861,33 @@ namespace Duplicati.Library.Interface
         IRestoreTestBudget Budget { get; }
     }
 
+    /// <summary>
+    /// The files with one extension that test-filters counted
+    /// </summary>
+    public interface IFileExtensionSummary
+    {
+        /// <summary>
+        /// The extension in lower case, with the dot, or an empty string for files without one
+        /// </summary>
+        string Extension { get; }
+        /// <summary>
+        /// The number of files
+        /// </summary>
+        long FileCount { get; }
+        /// <summary>
+        /// The total size of the files whose size could be read
+        /// </summary>
+        long FileSize { get; }
+    }
+
     public interface ITestFilterResults : IBasicResults
     {
         long FileSize { get; set; }
         long FileCount { get; set; }
+        /// <summary>
+        /// The counted files grouped by extension, largest total size first
+        /// </summary>
+        IEnumerable<IFileExtensionSummary> FileExtensions { get; }
     }
 
     public interface ISystemInfoResults : IBasicResults

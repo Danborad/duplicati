@@ -19,8 +19,6 @@
 // FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER 
 // DEALINGS IN THE SOFTWARE.
 
-#nullable enable
-
 using System;
 using System.Collections.Generic;
 using System.IO;
@@ -111,6 +109,54 @@ public static class PreloadSettingsLoader
     .ToArray();
 
     /// <summary>
+    /// The shared locations that were searched for preload settings before 2.3.0.107.
+    /// They are no longer read, because a user other than the one running Duplicati can write there.
+    /// </summary>
+    private static readonly string[] LegacyPreloadPaths = new string[]
+    {
+        // macOS reports CommonApplicationData as /usr/share
+        OperatingSystem.IsMacOS()
+            ? ""
+            : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "Duplicati", FILE_NAME),
+
+        OperatingSystem.IsMacOS() || OperatingSystem.IsLinux()
+            ? Path.Combine("/usr/local/share", "Duplicati", FILE_NAME)
+            : "",
+    }
+    .Where(x => Path.IsPathRooted(x))
+    .Distinct()
+    .ToArray();
+
+    /// <summary>
+    /// Gets the preload settings files that exist in a location that is no longer read
+    /// </summary>
+    /// <returns>The full paths of the files</returns>
+    public static IReadOnlyList<string> GetIgnoredLegacyPreloadFiles()
+        => FindIgnoredLegacyFiles(LegacyPreloadPaths, GetSearchPaths(DataFolderManager.PORTABLE_MODE, PreloadSettingsFile, PreloadPaths, PortablePreloadPaths).paths, File.Exists);
+
+    /// <summary>
+    /// Finds the legacy preload settings files that exist and are not searched
+    /// </summary>
+    /// <param name="legacyPaths">The legacy locations</param>
+    /// <param name="searchedPaths">The paths that are searched</param>
+    /// <param name="exists">Checks if a file exists</param>
+    /// <returns>The legacy files that are not read</returns>
+    internal static IReadOnlyList<string> FindIgnoredLegacyFiles(IEnumerable<string> legacyPaths, IEnumerable<string> searchedPaths, Func<string, bool> exists)
+    {
+        // The data folder can be the legacy folder, such as for a Windows service
+        var searched = new HashSet<string>(
+            searchedPaths.Where(Path.IsPathRooted).Select(Path.GetFullPath),
+            OperatingSystem.IsLinux() ? StringComparer.Ordinal : StringComparer.OrdinalIgnoreCase);
+
+        return legacyPaths
+            .Where(Path.IsPathRooted)
+            .Select(Path.GetFullPath)
+            .Where(path => !searched.Contains(path) && exists(path))
+            .Distinct()
+            .ToArray();
+    }
+
+    /// <summary>
     /// Configures the preload settings for the given executable
     /// </summary>
     /// <param name="arguments">The source commandline arguments</param>
@@ -132,7 +178,71 @@ public static class PreloadSettingsLoader
 
         dbsettings = db;
         ApplyEnvironmentVariables(env);
+        ApplyPreloadArguments(ref arguments, args);
+    }
+
+    /// <summary>
+    /// Applies the arguments from the preload settings. The options that choose the data folder,
+    /// and whether an insecure one is accepted, are read from the process command line and
+    /// environment before the arguments reach the program, so they are also applied as the
+    /// environment variables they can be given as. Like the other preload settings, they do not
+    /// overwrite a variable that is already set, and the command line still wins.
+    /// </summary>
+    /// <param name="arguments">The source commandline arguments</param>
+    /// <param name="args">The arguments from the preload settings</param>
+    internal static void ApplyPreloadArguments(ref string[] arguments, List<string> args)
+    {
+        arguments ??= [];
+        // An option that is already given is not taken from the preload settings
+        var given = new HashSet<string>(arguments.Select(GetArgumentName), StringComparer.OrdinalIgnoreCase);
+        var applied = args.Where(x => !given.Contains(GetArgumentName(x))).ToList();
+
         ApplyCommandLineArguments(ref arguments, args);
+        ApplyEnvironmentVariables(GetEarlyOptionVariables(applied));
+    }
+
+    /// <summary>
+    /// Finds the options in the arguments that are read before the arguments reach the program
+    /// </summary>
+    /// <param name="args">The arguments</param>
+    /// <returns>The environment variables for the options that are given, with their values</returns>
+    internal static Dictionary<string, string> GetEarlyOptionVariables(IReadOnlyList<string> args)
+    {
+        var options = new (string Option, string Variable)[] {
+            (DataFolderManager.PORTABLE_MODE_OPTION, DataFolderManager.GetOptionVariableName(DataFolderManager.PORTABLE_MODE_OPTION)),
+            (DataFolderManager.SERVER_DATAFOLDER_OPTION, DataFolderManager.GetOptionVariableName(DataFolderManager.SERVER_DATAFOLDER_OPTION)),
+            (Util.AllowInsecureDatafolderOption, Util.AllowInsecureDatafolderEnvVar),
+        };
+
+        var result = new Dictionary<string, string>();
+        foreach (var (option, variable) in options)
+        {
+            var value = FindOptionValue(args, option);
+            if (value != null)
+                result[variable] = value;
+        }
+        return result;
+    }
+
+    /// <summary>
+    /// Finds the value of an option in the arguments, read as the data folder options are read
+    /// from the command line: the last one counts, and a flag without a value is true
+    /// </summary>
+    /// <param name="args">The arguments</param>
+    /// <param name="option">The option, without the leading dashes</param>
+    /// <returns>The value, or null if the option is not given</returns>
+    private static string? FindOptionValue(IReadOnlyList<string> args, string option)
+    {
+        var opt = $"--{option}";
+        for (var i = args.Count - 1; i >= 0; i--)
+        {
+            var token = args[i];
+            if (token.StartsWith(opt + "=", StringComparison.OrdinalIgnoreCase))
+                return token[(opt.Length + 1)..].Trim('"');
+            if (string.Equals(token, opt, StringComparison.OrdinalIgnoreCase))
+                return i + 1 < args.Count && !args[i + 1].StartsWith("--", StringComparison.Ordinal) ? args[i + 1] : "true";
+        }
+        return null;
     }
 
     /// <summary>

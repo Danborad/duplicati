@@ -58,20 +58,67 @@ namespace Duplicati.WebserverCore.Endpoints.V2
 
         private static ResponseEnvelope<ConnectionStringDto> AddConnectionString([FromServices] Connection connection, [FromBody] CreateConnectionStringDto input)
         {
+            RequireBaseUrl(input.BaseUrl);
+
             var item = new ConnectionString
             {
                 Name = input.Name,
                 // The UI leaves the description out as null, and the column does not allow it
                 Description = input.Description ?? string.Empty,
-                BaseUrl = input.BaseUrl
+                BaseUrl = UnmaskFromBackup(connection, input.BaseUrl, input.BackupId)
             };
 
             connection.AddConnectionString(item);
             return ResponseEnvelope.Result(MapToDto(item, connection));
         }
 
+        /// <summary>
+        /// Restores the masked values of a URL from the destinations of the backup it comes from.
+        /// The UI can save the destination of an existing backup as a connection string, and has
+        /// that URL only as the server sent it, with the secrets masked.
+        /// </summary>
+        /// <param name="connection">The database connection</param>
+        /// <param name="baseUrl">The URL, which may have masked values</param>
+        /// <param name="backupId">The backup the URL comes from, if any</param>
+        /// <returns>The URL with the masked values restored</returns>
+        private static string UnmaskFromBackup(Connection connection, string baseUrl, string? backupId)
+        {
+            if (!Connection.UrlContainsPasswordPlaceholder(baseUrl))
+                return baseUrl;
+
+            if (string.IsNullOrWhiteSpace(backupId))
+                throw new BadRequestException("The URL has masked values, so the backup it comes from is needed to restore them");
+
+            var backup = connection.GetBackup(backupId)
+                ?? throw new NotFoundException("Backup not found");
+
+            var previousUrls = new List<string>();
+            if (!string.IsNullOrWhiteSpace(backup.TargetURL))
+                previousUrls.Add(backup.TargetURL);
+            foreach (var target in backup.AdditionalTargetURLs ?? [])
+                if (!string.IsNullOrWhiteSpace(target?.TargetUrl))
+                    previousUrls.Add(target.TargetUrl);
+
+            string unmasked;
+            try
+            {
+                unmasked = QuerystringMasking.Unmask(baseUrl, previousUrls);
+            }
+            catch (InvalidOperationException ex)
+            {
+                throw new BadRequestException(ex.Message);
+            }
+
+            if (Connection.UrlContainsPasswordPlaceholder(unmasked))
+                throw new BadRequestException("The URL has masked values that the backup does not have");
+
+            return unmasked;
+        }
+
         private static ResponseEnvelope<ConnectionStringDto> UpdateConnectionString([FromServices] Connection connection, long id, [FromBody] UpdateConnectionStringDto input)
         {
+            RequireBaseUrl(input.BaseUrl);
+
             var item = connection.GetConnectionString(id);
             if (item == null)
                 throw new NotFoundException("Connection string not found");
@@ -92,6 +139,16 @@ namespace Duplicati.WebserverCore.Endpoints.V2
             return ResponseEnvelope.Result(MapToDto(item, connection));
         }
 
+        /// <summary>
+        /// Refuses a connection string without a URL, as no backup could use it
+        /// </summary>
+        /// <param name="baseUrl">The URL of the connection string</param>
+        private static void RequireBaseUrl(string? baseUrl)
+        {
+            if (string.IsNullOrWhiteSpace(baseUrl))
+                throw new BadRequestException("A connection string needs a URL");
+        }
+
         private static ResponseEnvelope<object> DeleteConnectionString([FromServices] Connection connection, long id)
         {
             var backups = connection.GetBackupsUsingConnectionString(id);
@@ -108,26 +165,34 @@ namespace Duplicati.WebserverCore.Endpoints.V2
             if (cs == null)
                 throw new NotFoundException("Connection string not found");
 
-            var updatedBackupIds = new List<string>();
+            if (input?.BackupIDs == null)
+                throw new BadRequestException("BackupIDs must not be null");
+
+            var updates = new List<(string BackupId, Duplicati.Server.Serialization.Interface.IBackup Backup, string TargetUrl)>(input.BackupIDs.Length);
 
             foreach (var backupId in input.BackupIDs)
             {
-                var backup = connection.GetBackup(backupId) as Duplicati.Server.Database.Backup;
+                if (string.IsNullOrWhiteSpace(backupId))
+                    throw new BadRequestException("Backup ID cannot be empty");
+
+                var backup = connection.GetBackup(backupId);
                 if (backup == null)
                     throw new NotFoundException($"Backup {backupId} not found");
+
+                if (backup.IsTemporary)
+                    throw new BadRequestException($"Backup {backupId} is temporary and cannot be updated");
 
                 if (backup.ConnectionStringID != id)
                     throw new BadRequestException($"Backup {backupId} does not use connection string {id}");
 
-                backup.TargetURL = MergeConnectionStrings(cs.BaseUrl, backup.TargetURL);
-                connection.AddOrUpdateBackupAndSchedule(backup, null);
-
-                updatedBackupIds.Add(backupId);
+                updates.Add((backupId, backup, MergeConnectionStrings(cs.BaseUrl, backup.TargetURL)));
             }
+
+            connection.UpdateBackupTargetUrls(updates.Select(x => (x.Backup, x.TargetUrl)));
 
             return ResponseEnvelope.Result(new BulkUpdateBackupsResponseDto
             {
-                UpdatedBackupIDs = updatedBackupIds.ToArray()
+                UpdatedBackupIDs = updates.Select(x => x.BackupId).ToArray()
             });
         }
 

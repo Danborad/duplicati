@@ -185,6 +185,15 @@ public static class LicenseHelper
 
     private static Dictionary<string, int> UnlicensedSeats = new Dictionary<string, int>
     {
+#if DEBUG
+        { DuplicatiLicenseFeatures.Office365Users, 100 },
+        { DuplicatiLicenseFeatures.Office365Groups, 100 },
+        { DuplicatiLicenseFeatures.Office365Sites, 100 },
+        { DuplicatiLicenseFeatures.GoogleWorkspaceUsers, 100 },
+        { DuplicatiLicenseFeatures.GoogleWorkspaceGroups, 100 },
+        { DuplicatiLicenseFeatures.GoogleWorkspaceSharedDrives, 100 },
+        { DuplicatiLicenseFeatures.GoogleWorkspaceSites, 100 }
+#else
         { DuplicatiLicenseFeatures.Office365Users, 5 },
         { DuplicatiLicenseFeatures.Office365Groups, 5 },
         { DuplicatiLicenseFeatures.Office365Sites, 5 },
@@ -192,20 +201,34 @@ public static class LicenseHelper
         { DuplicatiLicenseFeatures.GoogleWorkspaceGroups, 5 },
         { DuplicatiLicenseFeatures.GoogleWorkspaceSharedDrives, 5 },
         { DuplicatiLicenseFeatures.GoogleWorkspaceSites, 5 }
+#endif
     };
 
     private static int GetDefaultSeats(string feature)
         => UnlicensedSeats.GetValueOrDefault(feature, 0);
 
     private static int GetFeatureSeats(string feature)
+        => TryGetLicensedSeats(feature, out var seats) ? seats : GetDefaultSeats(feature);
+
+    /// <summary>
+    /// Gets the seats the license grants for a feature
+    /// </summary>
+    /// <param name="feature">The license feature, see <see cref="DuplicatiLicenseFeatures"/></param>
+    /// <param name="seats">The licensed seats</param>
+    /// <returns><c>false</c> when no license decides the seats, so the test license applies</returns>
+    private static bool TryGetLicensedSeats(string feature, out int seats)
     {
+        seats = 0;
         var data = LicenseData;
-        if (data == null)
-            return GetDefaultSeats(feature);
-
-        if (!int.TryParse(data.Features.GetValueOrDefault(feature, "0"), out int seats))
-            return GetDefaultSeats(feature);
-
-        return seats;
+        return data != null && int.TryParse(data.Features.GetValueOrDefault(feature, "0"), out seats);
     }
+
+    /// <summary>
+    /// Whether the seats for a feature come from the built-in test license, which grants a few
+    /// seats for evaluation when no license covers the feature
+    /// </summary>
+    /// <param name="feature">The license feature, see <see cref="DuplicatiLicenseFeatures"/></param>
+    /// <returns><c>true</c> if the feature runs on the test license</returns>
+    public static bool IsTestLicense(string feature)
+        => !TryGetLicensedSeats(feature, out _) && GetDefaultSeats(feature) > 0;
 }

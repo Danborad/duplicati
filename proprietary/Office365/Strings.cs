@@ -11,6 +11,16 @@ internal static class Strings
     public static string ProviderDescription => LC.L(
         "Expose Microsoft 365 content through a virtual folder structure organized by content type and internal structure.");
 
+    public static string PstProviderDisplayName => LC.L("Microsoft 365 mailbox to Outlook data file");
+
+    public static string PstProviderDescription => LC.L(
+        "Restores the mail, calendars, contacts and tasks from a Microsoft 365 backup into an Outlook data file (.pst), without needing a tenant to restore to. Other items are skipped.");
+
+    public static string PstRestoreMissingPath(string key) => LC.L($"The path of the Outlook data file to write is missing. Use the format: {key}://path/to/file.pst");
+    public static string PstRestoreFolderMissing(string folder) => LC.L($"The folder to write the Outlook data file to does not exist: {folder}");
+    public static string PstRestoreTargetIsFolder(string path) => LC.L($"The Outlook data file path is an existing folder: {path}");
+    public static string PstRestoreTargetExists(string path, string optionName) => LC.L($"The Outlook data file already exists: {path}. Use the option --{optionName} to replace it.");
+
     public static string WebModuleDisplayName => LC.L("Microsoft 365 Web Module");
     public static string WebModuleDescription => LC.L("Provides a web API for managing Microsoft 365 backups.");
 
@@ -107,6 +117,8 @@ internal static class Strings
     public static string UnlicensedUserLookupIncomplete(int listed) => LC.L($"The list of user accounts in the tenant is incomplete; only {listed} accounts without an assigned Microsoft 365 license could be read. Personal sites belonging to the remaining unlicensed users cannot be identified and will consume a license seat.");
 
     public static string LicenseWarning(SourceItems.Office365MetaType type, int approved) => LC.L($"Licensed Microsoft 365 feature seats exceeded for {type} ({approved}). Some items will not be backed up, and some folders may be empty.");
+
+    public static string TestLicenseWarning => LC.L("No license for Microsoft 365 was found, so this job used the test license. The test license is for evaluation only and limits how many users, groups and sites are backed up.");
 
     public static string UserLicenseStateUnavailable(string userId) => LC.L($"The assigned licenses of the user account {userId} could not be read, so it cannot be determined whether the account consumes a license seat. The account is counted as consuming a seat.");
 }

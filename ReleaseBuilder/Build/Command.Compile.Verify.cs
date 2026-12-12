@@ -46,15 +46,11 @@ public static partial class Command
 
             string[] extras = target.OS switch
             {
-                OSType.Windows => ["Vanara.PInvoke.Kernel32.dll", "Vanara.PInvoke.VssApi.dll", "Duplicati.Library.WindowsModules.dll"],
+                OSType.Windows => ["Vanara.PInvoke.Kernel32.dll", "Duplicati.Library.WindowsModules.dll"],
                 OSType.MacOS => [],
                 OSType.Linux => [],
                 _ => throw new Exception($"Not supported OS: {target.OS}")
             };
-
-            // For now, Vanara is not supported on ARM
-            if (target.OS == OSType.Windows && target.Arch != ArchType.Arm64 && target.Arch != ArchType.Arm7)
-                extras = extras.Append("ijwhost.dll").ToArray();
 
             // Random sample of files we expect
             string[] probeFiles = [
@@ -286,7 +282,7 @@ public static partial class Command
             { "Microsoft.Extensions.Logging.Abstractions", new Version(10, 0, 0, 0) },
             { "Microsoft.Extensions.Options", new Version(10, 0, 0, 0) },
             { "Microsoft.Extensions.Primitives", new Version(10, 0, 0, 0) },
-            { "System.IO.Hashing", new Version(10, 0, 0, 3) }
+            { "System.IO.Hashing", new Version(10, 0, 0, 16) }
         };
 
         /// <summary>

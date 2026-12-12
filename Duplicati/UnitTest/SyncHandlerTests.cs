@@ -1419,6 +1419,77 @@ public class SyncHandlerTests : BasicSetupHelper
         Assert.AreEqual(1, second.FilesUploaded);
         Assert.AreEqual("upper", File.ReadAllText(Path.Combine(localTarget, "Docs", "a.txt")));
     }
+
+    /// <summary>
+    /// Folder names with characters outside the BMP (an emoji is two UTF-16 units) went
+    /// wrong twice: the destination URL encoded each half on its own, so "📁📁" was made
+    /// as four U+FFFD on a file destination, and the inventory cut such a folder off one
+    /// character too late, so "📁/sub" was listed as "ub" and "📁📁/a/deep.txt" as a file
+    /// of "📁📁". Under UseLocalState with deletes on, the inventory decides what the
+    /// destination holds that the source does not, so those answers made a run delete
+    /// what was not there. Two runs sync such folders end to end: the names on the
+    /// destination are kept, and the second run uploads only the new files and deletes
+    /// nothing.
+    /// </summary>
+    [Test]
+    [Category("Sync")]
+    public async Task TestSyncUseLocalStateKeepsFoldersWithCharactersOutsideTheBmpAsync()
+    {
+        var dataFolder = Path.Combine(BASEFOLDER, "sync_data_emoji");
+        if (Directory.Exists(dataFolder)) Directory.Delete(dataFolder, true);
+        Directory.CreateDirectory(Path.Combine(dataFolder, "📁", "sub"));
+        Directory.CreateDirectory(Path.Combine(dataFolder, "📁📁", "a"));
+        File.WriteAllText(Path.Combine(dataFolder, "📁", "top.txt"), "top");
+        File.WriteAllText(Path.Combine(dataFolder, "📁", "sub", "x.txt"), "x");
+        File.WriteAllText(Path.Combine(dataFolder, "📁📁", "a", "deep.txt"), "deep");
+
+        // The fixture's destination and sync database are shared by every test and kept
+        // between runs; this test reads the inventory, so it gets its own.
+        var localTarget = Path.Combine(BASEFOLDER, "sync_target_emoji");
+        if (Directory.Exists(localTarget)) Directory.Delete(localTarget, true);
+        Directory.CreateDirectory(localTarget);
+        var localBackendUrl = "file://" + localTarget.Replace("\\", "/");
+
+        var opts = new Dictionary<string, string>
+        {
+            ["no-encryption"] = "true",
+            ["snapshot-policy"] = "off",
+            ["sync-remote-state"] = "UseLocalState",
+            ["sync-then-delete"] = "true",
+            ["dbpath"] = Path.Combine(BASEFOLDER, $"sync-emoji-{Guid.NewGuid():N}.sqlite"),
+        };
+
+        ISyncResults first;
+        using (var c = new Controller(localBackendUrl, opts, null))
+        {
+            first = await c.SyncAsync(new[] { dataFolder }, null);
+        }
+        Assert.IsEmpty(first.Warnings, $"The first run warned: {string.Join(" | ", first.Warnings)}");
+        CollectionAssert.AreEquivalent(new[] { "📁", "📁📁" }, Directory.GetDirectories(localTarget).Select(Path.GetFileName));
+        Assert.AreEqual("top", File.ReadAllText(Path.Combine(localTarget, "📁", "top.txt")));
+        Assert.AreEqual("x", File.ReadAllText(Path.Combine(localTarget, "📁", "sub", "x.txt")));
+        Assert.AreEqual("deep", File.ReadAllText(Path.Combine(localTarget, "📁📁", "a", "deep.txt")));
+
+        // New files next to the existing ones, in an existing and in a new sub-folder
+        File.WriteAllText(Path.Combine(dataFolder, "📁", "sub", "y.txt"), "y");
+        Directory.CreateDirectory(Path.Combine(dataFolder, "📁📁", "b"));
+        File.WriteAllText(Path.Combine(dataFolder, "📁📁", "b", "z.txt"), "z");
+
+        ISyncResults second;
+        using (var c = new Controller(localBackendUrl, opts, null))
+        {
+            second = await c.SyncAsync(new[] { dataFolder }, null);
+        }
+        Assert.IsEmpty(second.Warnings, $"The second run warned: {string.Join(" | ", second.Warnings)}");
+        Assert.AreEqual(2, second.FilesUploaded, "Only the two new files should be uploaded.");
+        Assert.AreEqual(3, second.UnchangedFiles, "The three files of the first run should be unchanged.");
+        Assert.AreEqual(0, second.FilesDeleted, "No file was removed from the source.");
+        Assert.AreEqual(0, second.FoldersDeleted, "No folder was removed from the source.");
+        Assert.AreEqual("y", File.ReadAllText(Path.Combine(localTarget, "📁", "sub", "y.txt")));
+        Assert.AreEqual("z", File.ReadAllText(Path.Combine(localTarget, "📁📁", "b", "z.txt")));
+        Assert.AreEqual("deep", File.ReadAllText(Path.Combine(localTarget, "📁📁", "a", "deep.txt")));
+        CollectionAssert.AreEquivalent(new[] { "📁", "📁📁" }, Directory.GetDirectories(localTarget).Select(Path.GetFileName));
+    }
 }
 
 /// <summary>
@@ -1456,6 +1527,8 @@ public class TrailingSlashFolderSyncHandlerTests : BasicSetupHelper
     /// <summary>
     /// A remote folder listed as "sub/" must be recognized as the existing "sub" folder:
     /// no InvalidRemoteName warning, and the folder is not re-created on the second run.
+    /// The backend also lists "." and "../" in every folder; those are skipped without
+    /// a warning and are never treated as sub-folders.
     /// </summary>
     [Test]
     [Category("Sync")]
@@ -1495,6 +1568,8 @@ public class TrailingSlashFolderSyncHandlerTests : BasicSetupHelper
         Assert.AreEqual(0, second.FilesUploaded);
         Assert.IsFalse(second.Warnings.Any(w => w.Contains("InvalidRemoteName")),
             "Trailing-slash folder names must not be reported as unsafe. Warnings: " + string.Join("; ", second.Warnings));
+        Assert.IsEmpty(first.Warnings.Concat(second.Warnings), "The \".\" and \"../\" entries must be skipped silently");
+        CollectionAssert.AreEquivalent(new[] { "sub" }, Directory.GetDirectories(targetDir).Select(Path.GetFileName));
     }
 }
 
@@ -2213,6 +2288,32 @@ public class LocalSyncDatabaseTests
         // An empty folder yields nothing.
         var empty = await db.GetInventoryItemsInFolderAsync("nonexistent", CancellationToken.None).Select(x => x.RelativePath).ToListAsync(CancellationToken.None);
         Assert.IsEmpty(empty);
+    }
+
+    /// <summary>
+    /// A folder name with characters outside the BMP is longer in C# (two UTF-16 units
+    /// each) than in SQLite (one character each). The part of a path below the folder
+    /// must start right after the folder's "/" however the name is counted: the direct
+    /// children are the rows with no '/' left in that part, and the sub-folder names are
+    /// the text up to its first '/'.
+    /// </summary>
+    [TestCase("📁")]
+    [TestCase("📁📁")]
+    [TestCase("a/📁b")]
+    public async Task TheInventoryCutsTheFolderOffAfterItsNameWhenItHasCharactersOutsideTheBmpAsync(string folder)
+    {
+        using var db = new Duplicati.Library.Main.Database.Sync.LocalSyncDatabase(m_dbPath);
+        var baseTime = new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+
+        await db.UpsertInventoryAsync($"{folder}/direct.txt", 1, baseTime, null, CancellationToken.None);
+        await db.UpsertInventoryAsync($"{folder}/a/deep.txt", 2, baseTime, null, CancellationToken.None);
+        await db.UpsertInventoryAsync($"{folder}/sub/deep.txt", 3, baseTime, null, CancellationToken.None);
+
+        var children = await db.GetInventoryItemsInFolderAsync(folder, CancellationToken.None).Select(x => x.RelativePath).ToListAsync(CancellationToken.None);
+        CollectionAssert.AreEquivalent(new[] { $"{folder}/direct.txt" }, children);
+
+        var subfolders = await db.GetInventorySubfolderNamesAsync(folder, CancellationToken.None);
+        CollectionAssert.AreEquivalent(new[] { "a", "sub" }, subfolders);
     }
 
     /// <summary>

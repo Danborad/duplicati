@@ -26,7 +26,9 @@ using Duplicati.Server.Database;
 using Duplicati.Server.Serialization;
 using Duplicati.Server.Serialization.Interface;
 using Duplicati.WebserverCore.Abstractions;
+using Duplicati.WebserverCore.Dto;
 using Duplicati.WebserverCore.Exceptions;
+using Duplicati.WebserverCore.Services;
 using Microsoft.AspNetCore.Mvc;
 
 namespace Duplicati.WebserverCore.Endpoints.V1.Backup;
@@ -49,7 +51,11 @@ public class BackupGet : IEndpointV1
             => ExecuteGetLog(connection, databaseLockTracker, GetBackup(connection, id), offset, pagesize ?? 100))
             .RequireAuthorization();
 
-        group.MapGet("/backup/{id}/remotelog", ([FromServices] Connection connection, [FromServices] IDatabaseLockTracker databaseLockTracker, [FromRoute] string id, [FromQuery] long? offset, [FromQuery] long? pagesize)
+        group.MapGet("/backup/{id}/combined-log", ([FromServices] Connection connection, [FromServices] IDatabaseLockTracker databaseLockTracker, [FromRoute] string id, [FromQuery] long? offset, [FromQuery] long? pagesize)
+            => ExecuteGetCombinedLog(connection, databaseLockTracker, GetBackup(connection, id), offset, pagesize ?? 100))
+            .RequireAuthorization();
+
+        group.MapGet("/backup/{id}/remotelog",([FromServices] Connection connection, [FromServices] IDatabaseLockTracker databaseLockTracker, [FromRoute] string id, [FromQuery] long? offset, [FromQuery] long? pagesize)
             => ExecuteGetRemotelog(connection, databaseLockTracker, GetBackup(connection, id), offset, pagesize ?? 100))
             .RequireAuthorization();
 
@@ -65,21 +71,10 @@ public class BackupGet : IEndpointV1
             => ExecuteGetExportCmdline(connection, GetBackup(connection, id), exportPasswords ?? false))
             .RequireAuthorization();
 
-        group.MapGet("/backup/{id}/export", async ([FromServices] Connection connection, [FromServices] IHttpContextAccessor httpContextAccessor, [FromServices] IJWTTokenProvider jWTTokenProvider, [FromRoute] string id, [FromQuery(Name = "export-passwords")] bool? exportPasswords, [FromQuery] string? passphrase, [FromQuery] string token, CancellationToken ct) =>
-        {
-            // Custom authorization check
-            var singleOperationToken = jWTTokenProvider.ReadSingleOperationToken(token);
-            if (singleOperationToken.Operation != "export")
-                throw new UnauthorizedException("Invalid operation");
-
-            var (data, filename) = ExecuteGetExport(connection, GetBackup(connection, id), exportPasswords ?? false, passphrase);
-            var resp = httpContextAccessor.HttpContext!.Response;
-
-            resp.ContentLength = data.Length;
-            resp.ContentType = "application/octet-stream";
-            resp.Headers.Append("Content-Disposition", $"attachment; filename={filename}");
-            await resp.Body.WriteAsync(data, ct).ConfigureAwait(false);
-        });
+        // The passphrase is in the request body, so it is not part of the address
+        group.MapPost("/backup/{id}/export", async ([FromServices] Connection connection, [FromServices] IHttpContextAccessor httpContextAccessor, [FromRoute] string id, [FromBody] Dto.ExportBackupInputDto input, CancellationToken ct)
+            => await WriteExportAsync(connection, httpContextAccessor.HttpContext!.Response, id, input.ExportPasswords ?? false, input.Passphrase, ct).ConfigureAwait(false))
+            .RequireAuthorization();
 
         group.MapGet("/backup/{id}/isdbusedelsewhere", ([FromServices] Connection connection, [FromRoute] string id)
             => ExecuteGetIsdbUsedElsewhere(GetBackup(connection, id)))
@@ -92,6 +87,19 @@ public class BackupGet : IEndpointV1
 
     private static IBackup GetBackup(Connection connection, string id)
         => connection.GetBackup(id) ?? throw new NotFoundException("Backup not found");
+
+    /// <summary>
+    /// Writes the exported backup configuration to the response as a file
+    /// </summary>
+    private static async Task WriteExportAsync(Connection connection, HttpResponse response, string id, bool exportPasswords, string? passphrase, CancellationToken ct)
+    {
+        var (data, filename) = ExecuteGetExport(connection, GetBackup(connection, id), exportPasswords, passphrase);
+
+        response.ContentLength = data.Length;
+        response.ContentType = "application/octet-stream";
+        response.Headers.Append("Content-Disposition", $"attachment; filename={filename}");
+        await response.Body.WriteAsync(data, ct).ConfigureAwait(false);
+    }
 
     private static GetBackupResultDto ExecuteGet(Connection connection, IBackup bk)
     {
@@ -219,6 +227,61 @@ public class BackupGet : IEndpointV1
         }
     }
 
+    /// <summary>
+    /// Reads a page of the log of a backup together with the entries of the server log for that backup.
+    /// When the database of the backup does not exist yet, or is in use by a running task, only the
+    /// entries of the server log are returned, and the result says why.
+    /// </summary>
+    private static async Task<CombinedLogOutputDto> ExecuteGetCombinedLog(Connection connection, IDatabaseLockTracker databaseLockTracker, IBackup bk, long? offset, long pagesize)
+    {
+        var size = (int)Math.Max(10, Math.Min(500, pagesize));
+        var backupId = long.Parse(bk.ID);
+
+        // The server database is shared, so each read takes the lock of the connection
+        List<CombinedLogEntryDto> ReadServer(long? before, long? at, int? limit)
+        {
+            List<CombinedLogEntryDto> result = [];
+            connection.ExecuteWithCommand(cmd => result = CombinedLog.ReadServerLog(cmd, backupId, before, at, limit));
+            return result;
+        }
+        var server = new CombinedLog.Source((before, limit) => ReadServer(before, null, limit), at => ReadServer(null, at, null));
+
+        CombinedLogOutputDto ServerOnly(string reason)
+        {
+            var (entries, next) = CombinedLog.ReadPage([server], offset, size);
+            return new CombinedLogOutputDto(entries, false, reason, next);
+        }
+
+        var dbpath = Runner.GetEffectiveDBPath(bk);
+        if (!File.Exists(dbpath))
+            return ServerOnly("missing");
+
+        var dbLock = databaseLockTracker.TryAcquire(dbpath);
+        if (dbLock == null)
+            return ServerOnly("locked");
+
+        try
+        {
+            using (var con = Library.SQLiteHelper.SQLiteLoader.LoadConnection(dbpath))
+            using (var cmd = con.CreateCommand())
+            {
+                var sources = new List<CombinedLog.Source> { server };
+                // A database that was only partially created has no log yet
+                if (LogData.TableExists(cmd, "LogData"))
+                    sources.Add(new CombinedLog.Source(
+                        (before, limit) => CombinedLog.ReadBackupLog(cmd, before, null, limit),
+                        at => CombinedLog.ReadBackupLog(cmd, null, at, null)));
+
+                var (entries, next) = CombinedLog.ReadPage(sources, offset, size);
+                return new CombinedLogOutputDto(entries, true, null, next);
+            }
+        }
+        finally
+        {
+            await dbLock.DisposeAsync().ConfigureAwait(false);
+        }
+    }
+
     private static async Task<List<Dictionary<string, object>>> ExecuteGetRemotelog(Connection connection, IDatabaseLockTracker databaseLockTracker, IBackup bk, long? offset, long pagesize)
     {
         var dbpath = Runner.GetEffectiveDBPath(bk);
@@ -294,7 +357,7 @@ public class BackupGet : IEndpointV1
         if (!exportPasswords)
             RemovePasswords(backup);
 
-        return new Dto.ExportCommandlineDto(Runner.GetCommandLine(connection, Runner.CreateTask(DuplicatiOperation.BackupOrSync, backup)));
+        return new Dto.ExportCommandlineDto(Runner.GetCommandLine(connection, Runner.CreateTask(DuplicatiOperation.BackupOrSync, backup), exportPasswords));
     }
 
     private static Dto.ExportArgsOnlyDto ExecuteGetExportArgsOnly(Connection connection, IBackup backup, bool exportPasswords)
@@ -302,7 +365,7 @@ public class BackupGet : IEndpointV1
         if (!exportPasswords)
             RemovePasswords(backup);
 
-        var parts = Runner.GetCommandLineParts(connection, Runner.CreateTask(DuplicatiOperation.BackupOrSync, backup));
+        var parts = Runner.GetCommandLineParts(connection, Runner.CreateTask(DuplicatiOperation.BackupOrSync, backup), exportPasswords);
         return new Dto.ExportArgsOnlyDto(
             parts.First(),
             parts.Skip(1).Where(x => !x.StartsWith("--", StringComparison.Ordinal)),

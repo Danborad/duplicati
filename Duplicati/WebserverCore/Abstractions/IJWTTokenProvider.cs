@@ -32,14 +32,16 @@ public interface IJWTTokenProvider
     /// <param name="Expiration">The time the token expires.</param>
     /// <param name="UserId">The user ID the token is for.</param>    
     /// <param name="Operation">The operation the token is for.</param>
-    public record SingleOperationToken(DateTimeOffset ValidFrom, DateTimeOffset Expiration, string UserId, string Operation);
+    /// <param name="ResourceId">The id of the one item the token works for, or <c>null</c> if the operation has no item.</param>
+    public record SingleOperationToken(DateTimeOffset ValidFrom, DateTimeOffset Expiration, string UserId, string Operation, string? ResourceId);
     /// <summary>
     /// Represents a JWT token that can be used to sign in, instead of using a password.
     /// </summary>
     /// <param name="ValidFrom">The time the token was created.</param>
     /// <param name="Expiration">The time the token expires.</param>
-    /// <param name="UserId">The user ID the token is for.</param>    
-    public record SigninToken(DateTimeOffset ValidFrom, DateTimeOffset Expiration, string UserId);
+    /// <param name="UserId">The user ID the token is for.</param>
+    /// <param name="TokenId">The unique ID of the token, used to refuse a token that has been used before.</param>
+    public record SigninToken(DateTimeOffset ValidFrom, DateTimeOffset Expiration, string UserId, string TokenId);
     /// <summary>
     /// Represents a JWT token that can be used to access resources.
     /// </summary>
@@ -70,14 +72,16 @@ public interface IJWTTokenProvider
     /// </summary>
     /// <param name="userId">The user ID the token is for.</param>
     /// <param name="operation">The operation the token is for.</param>
+    /// <param name="resourceId">The id of the one item the token works for, such as a file to download, or <c>null</c> if the operation has no item.</param>
     /// <returns>The JWT token.</returns>
-    string CreateSingleOperationToken(string userId, string operation);
+    string CreateSingleOperationToken(string userId, string operation, string? resourceId);
     /// <summary>
     /// Creates a JWT token that can be used to sign in, instead of using a password.
     /// </summary>
     /// <param name="userId">The user ID the token is for.</param>
+    /// <param name="shortLived">Whether the token is used right away by a program, and not handled by a person.</param>
     /// <returns>The JWT token.</returns>
-    string CreateSigninToken(string userId);
+    string CreateSigninToken(string userId, bool shortLived);
 
     /// <summary>
     /// Creates a token that is only accepted by the MCP endpoint

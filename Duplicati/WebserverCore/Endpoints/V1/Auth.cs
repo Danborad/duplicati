@@ -88,6 +88,8 @@ public partial class Auth : IEndpointV1
                 // Any error with the signin token should be treated as unauthorized
                 if (ex is SecurityTokenExpiredException)
                     throw new UnauthorizedException("Signin token expired");
+                if (ex is UnauthorizedException)
+                    throw;
 
                 throw new UnauthorizedException("Failed to sign in");
             }
@@ -124,27 +126,34 @@ public partial class Auth : IEndpointV1
             if (!await loginThrottle.VerifyAsync(() => connection.ApplicationSettings.VerifyWebserverPassword(input.Password), ct))
                 throw new UnauthorizedException("Incorrect password");
 
-            var signinToken = tokenProvider.CreateSigninToken("web-api");
+            var signinToken = tokenProvider.CreateSigninToken("web-api", true);
             return new Dto.SigninTokenOutputDto(signinToken);
         });
 
         group.MapPost("auth/refresh/logout", ([FromServices] ILoginProvider loginProvider, [FromServices] IHttpContextAccessor httpContextAccessor, [FromBody] Dto.RefreshTokenInputDto? input) =>
             PerformLogout(loginProvider, httpContextAccessor, input));
 
-        group.MapPost("auth/issuetoken/{operation}", ([FromServices] Connection connection, [FromServices] IJWTTokenProvider tokenProvider, [FromRoute] string operation) =>
+        group.MapPost("auth/issuetoken/{operation}", ([FromServices] Connection connection, [FromServices] IJWTTokenProvider tokenProvider, [FromRoute] string operation, [FromQuery] long? id) =>
         {
+            string? resourceId;
             switch (operation)
             {
-                case "export":
                 case "bugreport":
-                case "websocket":
                 case RestoreDownload.TokenOperation:
+                    // A download token only works for the one file it is issued for
+                    if (id == null)
+                        throw new BadRequestException("The id of the file to download is required");
+                    resourceId = id.Value.ToString(System.Globalization.CultureInfo.InvariantCulture);
+                    break;
+
+                case "websocket":
+                    resourceId = null;
                     break;
 
                 default:
                     throw new BadRequestException("Invalid operation");
             }
-            var singleOperationToken = tokenProvider.CreateSingleOperationToken("web-api", operation);
+            var singleOperationToken = tokenProvider.CreateSingleOperationToken("web-api", operation, resourceId);
             return new Dto.SingleOperationTokenOutputDto(singleOperationToken);
         }).RequireAuthorization();
 
@@ -179,7 +188,7 @@ public partial class Auth : IEndpointV1
             {
                 authorized = true,
                 message = "Authorized",
-                socketToken = tokenProvider.CreateSingleOperationToken("web-api", "websocket"),
+                socketToken = tokenProvider.CreateSingleOperationToken("web-api", "websocket", null),
             });
         });
     }

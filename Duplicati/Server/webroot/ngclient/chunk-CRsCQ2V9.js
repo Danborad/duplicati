@@ -1,0 +1,1 @@
+import{Ar as lw,At as Dg,w as Gn}from"./main-TLQZY2NY.js";var t=class n{static ɵfac=function(e){return new(e||n)};static ɵcmp=lw({type:n,selectors:[[`app-welcome`]],decls:1,vars:0,template:function(e,i){e&1&&Dg(0,`router-outlet`)},dependencies:[Gn],styles:[`[_nghost-%COMP%]{display:flex;flex-direction:column;min-height:100vh}`]})};export{t as default};

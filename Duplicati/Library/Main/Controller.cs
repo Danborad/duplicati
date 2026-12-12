@@ -208,8 +208,8 @@ namespace Duplicati.Library.Main
 
             CheckAutoCompactInterval();
             CheckAutoVacuumInterval();
-            SourceProviderFactory.EnableMetadataStorageIfRequiredBySources(inputsources, m_options.RawOptions);
-            SourceProviderFactory.EnableCaseSensitiveFiltersIfRequiredBySources(inputsources, m_options.RawOptions);
+            SourceProviderFactory.EnableMetadataStorageIfRequiredBySources(inputsources, m_options.RawOptions, true);
+            SourceProviderFactory.EnableCaseSensitiveFiltersIfRequiredBySources(inputsources, m_options.RawOptions, true);
 
             // Fit the volumes the backup keeps at once to the temporary folder; the upload limit is
             // read when the backend manager is made, so this has to happen before the action starts
@@ -315,6 +315,15 @@ namespace Duplicati.Library.Main
                 if (config.Options.RawOptions.ContainsKey("restore-path") && string.IsNullOrWhiteSpace(config.Options.Restorepath))
                     throw new UserInformationException("The option --restore-path has no value. Write it as --restore-path=<folder>, or leave it out to restore to the original location.", "RestorePathHasNoValue");
 
+                // Bring the volumes back from archive storage first; this can take days, so it is
+                // done before the restore destination is opened
+                if (config.Options.Unfreeze
+                    && !await Operation.UnfreezeHandler.UnfreezeAndWaitAsync(config.Options, config.BackendUrl, config.Context.paths, config.Filter, config.Result.TaskControl).ConfigureAwait(false))
+                {
+                    config.Result.EndTime = DateTime.UtcNow;
+                    return;
+                }
+
                 using var restoreDestination =
                     (config.Options.Restorepath ?? "").StartsWith("@")
 
@@ -326,7 +335,7 @@ namespace Duplicati.Library.Main
                         .ConfigureAwait(false)
 
                     // Local destination
-                    : new SourceProvider.FileRestoreDestinationProvider(config.Options.Restorepath ?? "", config.Options.AllowRestoreOutsideTargetDirectory, config.Options.Overwrite);
+                    : new SourceProvider.FileRestoreDestinationProvider(config.Options.Restorepath ?? "", config.Options.AllowRestoreOutsideTargetDirectory, config.Options.AllowRestoreThroughSymlinks, config.Options.Overwrite);
 
                 if (restoreDestination == null)
                     throw new UserInformationException($"Could not find restore destination for path: {config.Options.Restorepath}", "InvalidRestoreDestination");
@@ -394,9 +403,9 @@ namespace Duplicati.Library.Main
             ).ConfigureAwait(false);
 
         /// <inheritdoc />
-        public async Task<IListFolderResults> ListFolderAsync(string[] folders, long offset, long limit, bool extendedData)
-            => await RunActionAsync(new ListFolderResults(), null, null, new { folders, offset, limit, extendedData }, static config =>
-                Operation.ListFolderHandler.RunAsync(config.Options, config.Result, config.Context.folders, config.Context.offset, config.Context.limit, config.Context.extendedData)
+        public async Task<IListFolderResults> ListFolderAsync(string[] folders, long offset, long limit, bool extendedData, bool pageRoots = false)
+            => await RunActionAsync(new ListFolderResults(), null, null, new { folders, offset, limit, extendedData, pageRoots }, static config =>
+                Operation.ListFolderHandler.RunAsync(config.Options, config.Result, config.Context.folders, config.Context.offset, config.Context.limit, config.Context.extendedData, config.Context.pageRoots)
             ).ConfigureAwait(false);
 
         /// <inheritdoc />
@@ -621,7 +630,7 @@ namespace Duplicati.Library.Main
         {
             m_options.RawOptions["dry-run"] = "true";
             m_options.RawOptions["dbpath"] = "INVALID!";
-            SourceProviderFactory.EnableCaseSensitiveFiltersIfRequiredBySources(paths, m_options.RawOptions);
+            SourceProviderFactory.EnableCaseSensitiveFiltersIfRequiredBySources(paths, m_options.RawOptions, true);
 
             // Redirect all messages from the filter to the message sink
             var filtertag = Logging.Log.LogTagFromType(typeof(Operation.Backup.FileEnumerationProcess));
@@ -707,8 +716,8 @@ namespace Duplicati.Library.Main
 
         public async Task<ISyncResults> SyncAsync(string[] sourcePaths, IFilter filter)
         {
-            SourceProviderFactory.EnableMetadataStorageIfRequiredBySources(sourcePaths, m_options.RawOptions);
-            SourceProviderFactory.EnableCaseSensitiveFiltersIfRequiredBySources(sourcePaths, m_options.RawOptions);
+            SourceProviderFactory.EnableMetadataStorageIfRequiredBySources(sourcePaths, m_options.RawOptions, true);
+            SourceProviderFactory.EnableCaseSensitiveFiltersIfRequiredBySources(sourcePaths, m_options.RawOptions, true);
 
             return await RunActionAsync(new SyncResults(), sourcePaths, filter, false, static async config =>
             {
@@ -845,7 +854,7 @@ namespace Duplicati.Library.Main
             using (Logging.Log.StartScope(logTarget, null))
             {
                 using var httpListener = m_options.LogHttpRequests || m_options.LogSocketData >= 0
-                    ? new NetworkTrafficLogger(m_options.LogHttpRequests, m_options.LogSocketData)
+                    ? NetworkTrafficLogger.Start(m_options.LogHttpRequests, m_options.LogSocketData)
                     : null;
 
                 try
@@ -1527,6 +1536,26 @@ namespace Duplicati.Library.Main
         }
 
         /// <summary>
+        /// Tells if an option is given with a value that changes anything: a boolean that is
+        /// on, or any other value that is not empty and not the default
+        /// </summary>
+        /// <param name="supportedOptions">The supported options, by name</param>
+        /// <param name="options">The options that are given</param>
+        /// <param name="name">The name of the option</param>
+        /// <returns><c>true</c> if the option is in effect</returns>
+        private static bool IsOptionInEffect(IReadOnlyDictionary<string, ICommandLineArgument> supportedOptions, IReadOnlyDictionary<string, string> options, string name)
+        {
+            if (!options.TryGetValue(name, out var value))
+                return false;
+
+            supportedOptions.TryGetValue(name, out var argument);
+            if (argument?.Type == CommandLineArgument.ArgumentType.Boolean)
+                return Library.Utility.Utility.ParseBool(value, true);
+
+            return !string.IsNullOrWhiteSpace(value) && value != argument?.DefaultValue;
+        }
+
+        /// <summary>
         /// This function will examine all options passed on the commandline, and test for unsupported or deprecated values.
         /// Any errors will be logged into the statistics module.
         /// </summary>
@@ -1600,6 +1629,7 @@ namespace Duplicati.Library.Main
             var moduleOptions = new List<ICommandLineArgument>();
             var disabledModuleOptions = new Dictionary<string, string>();
             var loadedModuleKeys = m_options.LoadedModules.Select(k => k.Key).ToHashSet();
+            var optionActivatedModules = new List<IOptionActivatedModule>();
 
             foreach (var m in DynamicLoader.GenericLoader.Modules)
             {
@@ -1607,7 +1637,11 @@ namespace Duplicati.Library.Main
                     continue;
 
                 if (loadedModuleKeys.Contains(m.Key))
+                {
                     moduleOptions.AddRange(m.SupportedCommands);
+                    if (m is IOptionActivatedModule optionActivated)
+                        optionActivatedModules.Add(optionActivated);
+                }
                 else
                     foreach (var c in m.SupportedCommands)
                     {
@@ -1654,9 +1688,11 @@ namespace Duplicati.Library.Main
             }
 
             // The prefix-based source providers (e.g. %HYPERV%) contribute their options
-            // when one of the sources is theirs
+            // when one of the sources is theirs. An operation without sources, such as a restore
+            // or a compact, cannot tell which providers the job uses, and the server passes the
+            // options of the job to every operation, so the options of all of them are accepted there
             foreach (var module in Library.SourceProviders.SourceProviderModules.BuiltInPrefixSourceProviderModules)
-                if (module.SupportedCommands != null && (paths ?? []).Any(module.MatchesSource))
+                if (module.SupportedCommands != null && (paths == null || paths.Any(module.MatchesSource)))
                     sourceProviderOptions.AddRange(module.SupportedCommands);
 
             //Figure out what options are supported by the restore destination provider, if the restore target is remote
@@ -1793,6 +1829,38 @@ namespace Duplicati.Library.Main
                     if (!string.IsNullOrWhiteSpace(validationMessage))
                         Logging.Log.WriteWarningMessage(LOGTAG, "OptionValidationError", null, validationMessage);
                 }
+            }
+
+            // A value from the server-wide settings is meant for many jobs, so it is not warned about,
+            // but it still counts as set for the options that need it
+            var fromServerSettings = (ropts.GetValueOrDefault(Options.OPTIONS_FROM_SERVER_SETTINGS_OPTION) ?? "")
+                .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+            // Some options do nothing unless another option is set as well
+            foreach (var (option, needed) in Options.OptionsThatNeedAnother)
+                if (!fromServerSettings.Contains(option) && IsOptionInEffect(supportedOptions, ropts, option) && !IsOptionInEffect(supportedOptions, ropts, needed))
+                    Logging.Log.WriteWarningMessage(LOGTAG, "OptionNeedsAnother", null, Strings.Controller.OptionNeedsAnotherWarning(option, needed));
+
+            // And some do nothing when another option overrides them
+            foreach (var (option, overriding) in Options.OptionsOverriddenByAnother)
+                if (!fromServerSettings.Contains(option) && IsOptionInEffect(supportedOptions, ropts, option) && IsOptionInEffect(supportedOptions, ropts, overriding))
+                    Logging.Log.WriteWarningMessage(LOGTAG, "OptionOverriddenByAnother", null, Strings.Controller.OptionOverriddenByAnotherWarning(option, overriding));
+
+            // A module that is only turned on by some of its options, such as a report without a
+            // destination, does nothing with its other options. Options that more than one part
+            // declares on purpose are left out, as another part may use them.
+            foreach (var module in optionActivatedModules)
+            {
+                if (module.ActivatingOptions.Count == 0 || module.ActivatingOptions.Any(x => IsOptionInEffect(supportedOptions, ropts, x)))
+                    continue;
+
+                var activating = module.ActivatingOptions.ToHashSet(StringComparer.OrdinalIgnoreCase);
+                foreach (var argument in module.SupportedCommands ?? [])
+                    if (!activating.Contains(argument.Name) && !Options.KnownDuplicates.Contains(argument.Name) && !fromServerSettings.Contains(argument.Name) && IsOptionInEffect(supportedOptions, ropts, argument.Name))
+                        Logging.Log.WriteWarningMessage(LOGTAG, "OptionNeedsAnother", null, activating.Count == 1
+                            ? Strings.Controller.OptionNeedsAnotherWarning(argument.Name, module.ActivatingOptions.First())
+                            : Strings.Controller.OptionNeedsOneOfWarning(argument.Name, string.Join(", --", module.ActivatingOptions)));
             }
 
             var scheme = Library.Utility.Utility.GuessScheme(m_backendUrl);

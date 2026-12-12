@@ -50,6 +50,11 @@ public class SystemInfoProvider(IApplicationSettings applicationSettings, Connec
     public const string SkipNextRunExtension = "v1:backup:skip-next-run";
 
     /// <summary>
+    /// The API extension that signals the server pauses in the time windows of the "pause-schedule" server setting
+    /// </summary>
+    public const string PauseScheduleExtension = "v1:server:pause-schedule";
+
+    /// <summary>
     /// The API extension that signals Sync jobs can keep each run in a dated snapshot folder,
     /// with the "sync-snapshot-folders" and "sync-keep-snapshots" options
     /// </summary>
@@ -99,12 +104,57 @@ public class SystemInfoProvider(IApplicationSettings applicationSettings, Connec
     /// why the check could not be done, or null when it was done
     /// </summary>
     public const string UpdateCheckErrorExtension = "v1:serverstate:update-check-error";
+
+    /// <summary>
+    /// The API extension that signals the "auto-install-updates" server setting: when it is "true",
+    /// an update found by the update check is installed without asking, once no task is running
+    /// </summary>
+    public const string AutoInstallUpdatesExtension = "v1:updates:auto-install";
     
     /// <summary>
     /// The API extension that signals exported configuration files carry the global advanced options
     /// in the "GlobalSettings" field, and that the import takes "global_options" to ignore, merge or apply them
     /// </summary>
     public const string ExportGlobalSettingsExtension = "v1:backup:export-global-settings";
+
+    /// <summary>
+    /// The API extension for exporting a backup configuration as a file with a POST request,
+    /// where the passphrase is in the request body and not in the address
+    /// </summary>
+    public const string ExportPostExtension = "v1:backup:export-post";
+
+    /// <summary>
+    /// The API extension that signals "GET /backup/{id}/files?all-versions=true" lists the sizes of a file in
+    /// the order of the listed versions: "Sizes[i]" is the size in the version "Filesets[i]", and a version
+    /// without the file has a size of -1. Before #8073 the sizes could come in another order. A server that
+    /// gets this extension in a backport must also get the change of #8073, or it reports the extension with
+    /// sizes in the wrong versions.
+    /// </summary>
+    public const string FileVersionsExtension = "v1:backup:file-versions";
+
+    /// <summary>
+    /// The API extension that signals "GET /backup/{id}/combined-log": the log of a backup together with
+    /// the entries of the server log for that backup, the newest first, each with its source (#1152)
+    /// </summary>
+    public const string CombinedLogExtension = "v1:backup:combined-log";
+    /// <summary>
+    /// The API extension that signals stopping or aborting a task that waits in the queue, with
+    /// "/task/{id}/stop" or "/task/{id}/abort", removes it from the queue
+    /// </summary>
+    public const string RemoveWaitingTaskExtension = "v1:task:remove-waiting";
+
+    /// <summary>
+    /// The API extension that signals "POST /task/{id}/move?position=N" moves a task that waits in the
+    /// queue to another place, where 0 runs next (#3710)
+    /// </summary>
+    public const string MoveWaitingTaskExtension = "v1:task:move-waiting";
+
+    /// <summary>
+    /// The API extension that signals "POST /api/v2/backup/list-folder" with no path and "PageRoots: true"
+    /// splits the root list into pages by "PageSize" and "Page", like the contents of a folder. Without
+    /// "PageRoots", or with a "PageSize" of 0, all the roots come on one page as before
+    /// </summary>
+    public const string ListFolderRootPagingExtension = "v2:backup:list-folder-root-paging";
 
     /// <summary>
     /// The API extensions that are available
@@ -143,13 +193,22 @@ public class SystemInfoProvider(IApplicationSettings applicationSettings, Connec
         "v2:backup:restore-test",
         BackupEnableDisableExtension,
         ExportGlobalSettingsExtension,
+        ExportPostExtension,
+        FileVersionsExtension,
+        CombinedLogExtension,
+        ListFolderRootPagingExtension,
         BackupRunAfterExtension,
         QueueCompletionActionExtension,
         SkipNextRunExtension,
+        PauseScheduleExtension,
+        RemoveWaitingTaskExtension,
+        MoveWaitingTaskExtension,
         CopyToTempDestination.ApiExtension,
+        PrimaryDestinationSwap.ApiExtension,
         RemoteDestinationDelete.ApiExtension,
         RestoreDownloadExtension,
         UpdateCheckErrorExtension,
+        AutoInstallUpdatesExtension,
         SyncSnapshotsExtension,
         SyncRestoreExtension,
         McpServerExtension,
@@ -522,6 +581,7 @@ public class SystemInfoProvider(IApplicationSettings applicationSettings, Connec
             TimeZones = systeminfo.TimeZones,
             DefaultOAuthURL = AuthIdOptionsHelper.DUPLICATI_OAUTH_SERVICE,
             DefaultOAuthURLv2 = AuthIdOptionsHelper.DUPLICATI_OAUTH_SERVICE_NEW,
+            AllowedOAuthServers = Duplicati.Library.Utility.OAuthServerAllowList.AllowedServers,
             PowerModeProviders = systeminfo.PowerModeProviders,
             LocalLicenseStatus = SystemInfoDto.LicenseStatusDto.Map(Proprietary.LicenseChecker.LicenseHelper.GetLocalLicenseData()),
             RemoteLicenseStatus = SystemInfoDto.LicenseStatusDto.Map(Proprietary.LicenseChecker.LicenseHelper.GetRemoteLicenseData()),

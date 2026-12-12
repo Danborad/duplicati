@@ -94,11 +94,43 @@ public class SettingsService(Connection connection, IJWTConfigProvider jwtConfig
         foreach (var key in GUARDED_OUTPUT)
             dict.Remove(key);
 
+        // The global options that hold a secret are not returned to the client
+        foreach (var key in dict.Keys.Where(IsGlobalOption).ToList())
+            dict[key] = Connection.MaskPasswordOption(key, dict[key])!;
+
         // Replace boolean mapped values, emit even if they are guarded
         foreach (var kvp in booleanMap)
             dict[kvp.Key] = kvp.Value;
 
         return dict;
+    }
+
+    /// <summary>
+    /// Checks if a setting is a global option, which is applied to every backup
+    /// </summary>
+    /// <param name="key">The name of the setting</param>
+    /// <returns><c>true</c> if the setting is a global option; otherwise <c>false</c></returns>
+    private static bool IsGlobalOption(string key)
+        => key.StartsWith("--", StringComparison.Ordinal);
+
+    /// <summary>
+    /// Checks if a value sent for a global option is the placeholder that was returned in
+    /// place of the stored secret, which means that the client did not change the option.
+    /// A placeholder for an option that is not stored cannot be restored, so it is rejected.
+    /// </summary>
+    /// <param name="key">The name of the global option</param>
+    /// <param name="value">The value sent by the client</param>
+    /// <param name="isStored">Whether the option has a stored value</param>
+    /// <returns><c>true</c> if the stored value is to be kept; otherwise <c>false</c></returns>
+    private static bool KeepsStoredSecret(string key, string? value, bool isStored)
+    {
+        if (!Connection.IsPasswordPlaceholder(value))
+            return false;
+
+        if (!isStored)
+            throw new BadRequestException($"The stored value for {key} was not found, please enter it again");
+
+        return true;
     }
 
     /// <summary>
@@ -124,6 +156,10 @@ public class SettingsService(Connection connection, IJWTConfigProvider jwtConfig
         if (values.TryGetValue(Server.Database.ServerSettings.CONST.REDUCED_REPORTING, out var reducedReportingValue))
             EnsureReducedReportingCanBeSet(reducedReportingValue?.ToString());
 
+        var pauseScheduleKey = values.Keys.FirstOrDefault(x => string.Equals(x, Server.Database.ServerSettings.CONST.PAUSE_SCHEDULE, StringComparison.OrdinalIgnoreCase));
+        if (pauseScheduleKey != null)
+            EnsurePauseScheduleIsValid(values[pauseScheduleKey]?.ToString());
+
         // Split into server settings and global settings
         var serversettings = values.Where(x => !string.IsNullOrWhiteSpace(x.Key) && !x.Key.StartsWith("--", StringComparison.Ordinal))
             .ToDictionary(x => x.Key, x => x.Value?.ToString());
@@ -142,6 +178,8 @@ public class SettingsService(Connection connection, IJWTConfigProvider jwtConfig
             foreach (var g in globalsettings)
                 if (g.Value == null)
                     existing.Remove(g.Key);
+                else if (KeepsStoredSecret(g.Key, g.Value.ToString(), existing.ContainsKey(g.Key)))
+                    continue;
                 else
                 {
                     if (existing.ContainsKey(g.Key))
@@ -166,8 +204,8 @@ public class SettingsService(Connection connection, IJWTConfigProvider jwtConfig
         if (GUARDED_OUTPUT.Any(x => string.Equals(x, key, StringComparison.OrdinalIgnoreCase)))
             throw new NotFoundException("Key not found");
 
-        if (key.StartsWith("--", StringComparison.Ordinal))
-            return connection.Settings.FirstOrDefault(x => string.Equals(key, x.Name, StringComparison.OrdinalIgnoreCase))?.Value;
+        if (IsGlobalOption(key))
+            return Connection.MaskPasswordOption(key, connection.Settings.FirstOrDefault(x => string.Equals(key, x.Name, StringComparison.OrdinalIgnoreCase))?.Value);
 
         return connection.GetSettings(Connection.SERVER_SETTINGS_ID).FirstOrDefault(x => string.Equals(key, x.Name, StringComparison.OrdinalIgnoreCase))?.Value;
     }
@@ -186,11 +224,17 @@ public class SettingsService(Connection connection, IJWTConfigProvider jwtConfig
         if (string.Equals(key, Server.Database.ServerSettings.CONST.REDUCED_REPORTING, StringComparison.OrdinalIgnoreCase))
             EnsureReducedReportingCanBeSet(value);
 
+        if (string.Equals(key, Server.Database.ServerSettings.CONST.PAUSE_SCHEDULE, StringComparison.OrdinalIgnoreCase))
+            EnsurePauseScheduleIsValid(value);
+
         if (key.StartsWith("--", StringComparison.Ordinal))
         {
             var settings = connection.Settings.ToList();
 
             var prop = settings.FirstOrDefault(x => string.Equals(key, x.Name, StringComparison.OrdinalIgnoreCase));
+            if (KeepsStoredSecret(key, value, prop != null))
+                return;
+
             if (prop == null)
                 settings.Add(prop = new Server.Database.Setting() { Name = key, Value = value });
             else
@@ -205,6 +249,22 @@ public class SettingsService(Connection connection, IJWTConfigProvider jwtConfig
                 { key,  value }
             };
             connection.ApplicationSettings.UpdateSettings(dict, false);
+        }
+    }
+
+    /// <summary>
+    /// Rejects a pause schedule that cannot be read, so that it is not stored and then ignored
+    /// </summary>
+    /// <param name="value">The schedule</param>
+    private static void EnsurePauseScheduleIsValid(string? value)
+    {
+        try
+        {
+            Server.LiveControls.ParsePauseSchedule(value);
+        }
+        catch (Exception ex) when (ex is FormatException || ex is OverflowException)
+        {
+            throw new BadRequestException($"The pause schedule is not valid: {ex.Message}");
         }
     }
 

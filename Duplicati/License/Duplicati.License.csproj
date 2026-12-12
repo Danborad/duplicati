@@ -2,6 +2,7 @@
 
   <PropertyGroup>
     <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
     <OutputType>Library</OutputType>
     <Copyright>Copyright © 2026 Team Duplicati, MIT license</Copyright>
   </PropertyGroup>
@@ -32,18 +33,6 @@
     </Content>
     <Content Include="..\..\thirdparty\aliyun-oss-csharp-sdk\licensedata.json">
       <Link>licenses\aliyun-oss-csharp-sdk\licensedata.json</Link>
-      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
-    </Content>
-    <Content Include="..\..\thirdparty\alphavss\Homepage.txt">
-      <Link>licenses\alphavss\Homepage.txt</Link>
-      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
-    </Content>
-    <Content Include="..\..\thirdparty\alphavss\License.txt">
-      <Link>licenses\alphavss\License.txt</Link>
-      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
-    </Content>
-    <Content Include="..\..\thirdparty\alphavss\licensedata.json">
-      <Link>licenses\alphavss\licensedata.json</Link>
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </Content>
     <Content Include="..\..\thirdparty\angular-gettext\Homepage.txt">
@@ -188,6 +177,18 @@
     </Content>
     <Content Include="..\..\thirdparty\MimeKit\licensedata.json">
       <Link>licenses\MimeKit\licensedata.json</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
+    <Content Include="..\..\thirdparty\PstBuilder\Homepage.txt">
+      <Link>licenses\PstBuilder\Homepage.txt</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
+    <Content Include="..\..\thirdparty\PstBuilder\license.txt">
+      <Link>licenses\PstBuilder\license.txt</Link>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </Content>
+    <Content Include="..\..\thirdparty\PstBuilder\licensedata.json">
+      <Link>licenses\PstBuilder\licensedata.json</Link>
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </Content>
     <Content Include="..\..\thirdparty\Otp.NET\Homepage.txt">
@@ -392,18 +393,6 @@
     </Content>
     <Content Include="..\..\thirdparty\JsonSignature\licensedata.json">
       <Link>licenses\JsonSignature\licensedata.json</Link>
-      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
-    </Content>
-    <Content Include="..\..\thirdparty\Minio\Homepage.txt">
-      <Link>licenses\Minio\Homepage.txt</Link>
-      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
-    </Content>
-    <Content Include="..\..\thirdparty\Minio\License.txt">
-      <Link>licenses\Minio\License.txt</Link>
-      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
-    </Content>
-    <Content Include="..\..\thirdparty\Minio\licensedata.json">
-      <Link>licenses\Minio\licensedata.json</Link>
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </Content>
     <Content Include="..\..\thirdparty\Mono.Unix\Homepage.txt">

@@ -59,7 +59,7 @@ public class BackupListing : IEndpointV2
             ? new DateTime(0)
             : Library.Utility.Timeparser.ParseTimeInterval(input.Time, DateTime.Now);
 
-        var r = await queueRunnerService.RunImmediatelyAsync(Runner.CreateListFolderContents(bk, input.Paths, time, input.PageSize ?? 1000, input.Page ?? 0, input.ReturnExtended ?? false)).ConfigureAwait(false) as IListFolderResults;
+        var r = await queueRunnerService.RunImmediatelyAsync(Runner.CreateListFolderContents(bk, input.Paths, time, input.PageSize ?? 1000, input.Page ?? 0, input.ReturnExtended ?? false, input.PageRoots ?? false)).ConfigureAwait(false) as IListFolderResults;
         if (r == null)
             throw new ServerErrorException("No result from list operation");
 
@@ -133,7 +133,9 @@ public class BackupListing : IEndpointV2
                     IsDirectory = x.IsDirectory,
                     Size = x.Size,
                     LastModified = x.LastModified,
-                    IsSymlink = x.IsSymlink
+                    IsSymlink = x.IsSymlink,
+                    Hash = x.Hash,
+                    MetadataHash = x.MetadataHash
                 }),
                 r.FileVersions.Page,
                 r.FileVersions.PageSize,

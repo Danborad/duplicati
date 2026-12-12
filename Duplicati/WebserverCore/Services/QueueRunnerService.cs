@@ -93,13 +93,48 @@ public class QueueRunnerService(
     }
 
     /// <inheritdoc/>
-    public async Task<IList<IQueuedTask>> RemoveWaitingTasksAsync()
+    public Task<IList<IQueuedTask>> RemoveWaitingTasksAsync()
+        => RemoveWaitingAsync(_ => true);
+
+    /// <inheritdoc/>
+    public async Task<bool> RemoveWaitingTaskAsync(long taskId)
+        => (await RemoveWaitingAsync(x => x.TaskID == taskId).ConfigureAwait(false)).Count > 0;
+
+    /// <inheritdoc/>
+    public bool MoveWaitingTask(long taskId, int position)
+    {
+        int from;
+        int to;
+        lock (_lock)
+        {
+            from = _tasks.FindIndex(x => x.TaskID == taskId);
+            if (from < 0)
+                return false;
+
+            var task = _tasks[from];
+            _tasks.RemoveAt(from);
+            to = Math.Clamp(position, 0, _tasks.Count);
+            _tasks.Insert(to, task);
+        }
+
+        Library.Logging.Log.WriteInformationMessage(LOGTAG, "QueuedTaskMoved", "Task {0} was moved in the queue from place {1} to place {2}", taskId, from, to);
+        eventPollNotify.SignalNewEvent();
+        eventPollNotify.SignalTaskQueueUpdate();
+        return true;
+    }
+
+    /// <summary>
+    /// Removes the tasks that wait in the queue and match, and reports each as finished and skipped
+    /// </summary>
+    /// <param name="match">The tasks to remove</param>
+    /// <returns>The removed tasks</returns>
+    private async Task<IList<IQueuedTask>> RemoveWaitingAsync(Predicate<IQueuedTask> match)
     {
         List<IQueuedTask> removed;
         lock (_lock)
         {
-            removed = [.. _tasks];
-            _tasks.Clear();
+            removed = _tasks.FindAll(match);
+            _tasks.RemoveAll(match);
         }
 
         foreach (var task in removed)

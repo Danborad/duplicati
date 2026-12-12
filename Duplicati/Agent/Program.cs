@@ -76,7 +76,11 @@ public static class Program
     /// <param name="SecretProviderCache">The secret provider cache level</param>
     /// <param name="SecretProviderPattern">The secret provider pattern</param>
     /// <param name="AllowInsecureDatafolder">Allow the data folder to be in a shared location without restricted permissions</param>
+    /// <param name="OAuthAllowedServers">The additional OAuth servers an AuthID may be sent to, separated with commas; null or empty allows only the built-in servers</param>
     /// <param name="ReducedReporting">Switch reduced reporting on or off for this machine; null leaves the stored setting unchanged</param>
+    /// <param name="LogSyslog">Where to send the log with syslog, such as udp://host:514 or local; null or empty does not use syslog</param>
+    /// <param name="LogSyslogLevel">The log level of the messages sent to syslog</param>
+    /// <param name="LogSyslogFacility">The syslog facility; null uses daemon</param>
     internal sealed record CommandLineArguments(
         string AgentRegistrationUrl,
         FileInfo AgentSettingsFile,
@@ -101,7 +105,11 @@ public static class Program
         SecretProviderHelper.CachingLevel SecretProviderCache,
         string SecretProviderPattern,
         bool AllowInsecureDatafolder,
-        bool? ReducedReporting
+        bool? ReducedReporting,
+        string? OAuthAllowedServers,
+        string? LogSyslog = null,
+        LogMessageType LogSyslogLevel = LogMessageType.Information,
+        string? LogSyslogFacility = null
     );
 
     private static string GetDefaultRegistrationUrl()
@@ -129,6 +137,9 @@ public static class Program
         var runWebservicePasswordOption = new Option<string?>("--webservice-password") { Description = "The password for the webserver, not set, or set to \"random\", a random value is used.", DefaultValueFactory = _ => null };
         var runSettingsEncryptionKeyOption = new Option<string?>("--settings-encryption-key") { Description = "The encryption key for the database settings", DefaultValueFactory = _ => null };
         var runWindowsEventlogOption = new Option<string>("--windows-eventlog") { Description = "The Windows event log to use as source.", DefaultValueFactory = _ => "" };
+        var runLogSyslogOption = new Option<string?>($"--{Server.Program.SYSLOG_OPTION}") { Description = "Send the log to syslog: udp://host:port or tcp://host:port for a syslog server (port 514 if left out), or local for the syslog of this machine", DefaultValueFactory = _ => null };
+        var runLogSyslogLevelOption = new Option<LogMessageType>($"--{Server.Program.SYSLOG_LEVEL_OPTION}") { Description = "The log level of the messages sent to syslog", DefaultValueFactory = _ => LogMessageType.Information };
+        var runLogSyslogFacilityOption = new Option<string?>($"--{Server.Program.SYSLOG_FACILITY_OPTION}") { Description = "The syslog facility, such as daemon, user or local0", DefaultValueFactory = _ => null };
         var runDisableDbEncryptionOption = new Option<bool>("--disable-db-encryption") { Description = "Disable database encryption", DefaultValueFactory = _ => false };
         var runDisableDefaultSecretProviderOption = new Option<bool>($"--{SecretProviderHelper.DISABLE_DEFAULT_SECRET_PROVIDER_OPTION}") { Description = $"Disable the default secret provider. Deprecated, use --{SecretProviderHelper.DISABLE_SECRET_PROVIDER_OPTION}={Enum.GetName(SecretProviderHelper.DisableSecretProviderMode.Default)} instead", DefaultValueFactory = _ => false };
         var runDisableSecretProviderOption = new Option<SecretProviderHelper.DisableSecretProviderMode>($"--{SecretProviderHelper.DISABLE_SECRET_PROVIDER_OPTION}") { Description = "The secret providers to disable: none, all, default (the default secret provider) or regular (the configured secret provider)", DefaultValueFactory = _ => SecretProviderHelper.DisableSecretProviderMode.None };
@@ -145,6 +156,7 @@ public static class Program
         var runPortableModeOption = new Option<bool>($"--{DataFolderManager.PORTABLE_MODE_OPTION}") { Description = "Use portable mode for locating the database and storing configuration", DefaultValueFactory = _ => DataFolderManager.PORTABLE_MODE };
         var runServerDatafolderOption = new Option<DirectoryInfo?>($"--{DataFolderManager.SERVER_DATAFOLDER_OPTION}") { Description = "The datafolder to use for locating the database and storing configuration", DefaultValueFactory = _ => new DirectoryInfo(DataFolderManager.GetDataFolder(DataFolderManager.AccessMode.ProbeOnly)) };
         var runReducedReportingOption = new Option<bool?>("--reduced-reporting") { Description = "Switch reduced reporting on or off for this machine, so every report leaving it carries log message ids only. A value enforced by the console cannot be switched off. Not given: the stored setting is kept.", DefaultValueFactory = _ => null };
+        var runOAuthAllowedServersOption = new Option<string?>($"--{Library.Utility.OAuthServerAllowList.OAUTH_ALLOWED_SERVERS_OPTION}") { Description = "The urls of additional OAuth servers that an AuthID may be sent to, separated with commas. Only the built-in OAuth servers are used if this is not set.", DefaultValueFactory = _ => null };
         var runAllowInsecureDatafolderOption = new Option<bool>($"--{DataFolderManager.ALLOW_INSECURE_DATAFOLDER_OPTION}") { Description = "Allow the data folder to be in a shared location (e.g. C:\\ProgramData) without restricted permissions", DefaultValueFactory = _ => false };
 
         var runcmd = new Command("run", "Runs the agent")
@@ -158,6 +170,9 @@ public static class Program
             runWebservicePasswordOption,
             runSettingsEncryptionKeyOption,
             runWindowsEventlogOption,
+            runLogSyslogOption,
+            runLogSyslogLevelOption,
+            runLogSyslogFacilityOption,
             runDisableDbEncryptionOption,
             runDisableDefaultSecretProviderOption,
             runDisableSecretProviderOption,
@@ -175,6 +190,7 @@ public static class Program
             runServerDatafolderOption,
             runAllowInsecureDatafolderOption,
             runReducedReportingOption,
+            runOAuthAllowedServersOption,
         };
         runcmd.SetAction((parseResult, cancellationToken) => RunAgentAsync(new CommandLineArguments(
             AgentRegistrationUrl: parseResult.GetValue(runAgentRegistrationUrlOption)!,
@@ -200,7 +216,11 @@ public static class Program
             SecretProviderCache: parseResult.GetValue(runSecretProviderCacheOption),
             SecretProviderPattern: parseResult.GetValue(runSecretProviderPatternOption)!,
             AllowInsecureDatafolder: parseResult.GetValue(runAllowInsecureDatafolderOption),
-            ReducedReporting: parseResult.GetValue(runReducedReportingOption)
+            ReducedReporting: parseResult.GetValue(runReducedReportingOption),
+            OAuthAllowedServers: parseResult.GetValue(runOAuthAllowedServersOption),
+            LogSyslog: parseResult.GetValue(runLogSyslogOption),
+            LogSyslogLevel: parseResult.GetValue(runLogSyslogLevelOption),
+            LogSyslogFacility: parseResult.GetValue(runLogSyslogFacilityOption)
         )));
 
         var clearAgentSettingsFileOption = new Option<FileInfo>("--agent-settings-file") { Description = "The file to use for the agent settings", DefaultValueFactory = _ => new FileInfo(Settings.DefaultSettingsFile) };
@@ -316,7 +336,8 @@ public static class Program
             SecretProviderCache: SecretProviderHelper.CachingLevel.None,
             SecretProviderPattern: secretProviderPattern,
             AllowInsecureDatafolder: false,
-            ReducedReporting: null
+            ReducedReporting: null,
+            OAuthAllowedServers: null
         ));
 
     /// <summary>
@@ -398,7 +419,26 @@ public static class Program
                     target.AddTarget(new WindowsEventLogSource(agentConfig.WindowsEventLog), LogMessageType.Information, null);
             }
 
+            AddSyslogTarget(target, agentConfig);
+
             Log.WriteMessage(LogMessageType.Information, LogTag, "AgentStarting", "Starting agent");
+
+            // Without a passphrase, the settings file is encrypted with a key kept in the default secret provider
+            if (string.IsNullOrWhiteSpace(agentConfig.AgentSettingsFilePassphrase))
+            {
+                var defaultProvider = await SecretProviderHelper.GetDefaultSecretProviderAsync(new Dictionary<string, string?>
+                {
+                    [SecretProviderHelper.DISABLE_SECRET_PROVIDER_OPTION] = agentConfig.DisableSecretProvider.ToString(),
+                    [SecretProviderHelper.DISABLE_DEFAULT_SECRET_PROVIDER_OPTION] = agentConfig.DisableDefaultSecretProvider.ToString(),
+                    ["secret-provider"] = agentConfig.SecretProvider
+                }, cts.Token);
+
+                var defaultKey = await Settings.GetOrCreateDefaultKeyAsync(defaultProvider, agentConfig.AgentSettingsFile.FullName, cts.Token);
+                if (defaultKey != null)
+                    agentConfig = agentConfig with { AgentSettingsFilePassphrase = defaultKey };
+                else if (!Settings.IsEncrypted(agentConfig.AgentSettingsFile.FullName))
+                    Log.WriteMessage(LogMessageType.Warning, LogTag, "AgentSettingsNotEncrypted", null, "The agent settings file is not encrypted, as no passphrase is given and no secret provider can store a key for it. Use --agent-settings-file-passphrase to encrypt it.");
+            }
 
             var settings = await RegisterAsync(agentConfig.AgentRegistrationUrl, agentConfig.AgentSettingsFile.FullName, agentConfig.AgentSettingsFilePassphrase, cts.Token);
 
@@ -520,6 +560,27 @@ public static class Program
     }
 
     /// <summary>
+    /// Sends the log to syslog if the options ask for it. The server that the agent runs logs through
+    /// the same target, so it is not given the syslog options as well.
+    /// </summary>
+    /// <param name="target">The log target of the agent</param>
+    /// <param name="agentConfig">The agent options</param>
+    internal static void AddSyslogTarget(ControllerMultiLogTarget target, CommandLineArguments agentConfig)
+    {
+        if (string.IsNullOrWhiteSpace(agentConfig.LogSyslog))
+            return;
+
+        try
+        {
+            target.AddTarget(SyslogLogDestination.Create(agentConfig.LogSyslog, agentConfig.LogSyslogFacility), agentConfig.LogSyslogLevel, null);
+        }
+        catch (ArgumentException ex)
+        {
+            Console.WriteLine($"The log is not sent to syslog: {ex.Message}");
+        }
+    }
+
+    /// <summary>
     /// Runs the server, restarting on crashes
     /// </summary>
     /// <param name="applicationSettings">The application settings for the server</param>
@@ -581,7 +642,11 @@ public static class Program
                 var registerClientData = await registration.RegisterAsync();
                 if (registerClientData.RegistrationData != null)
                 {
-                    Log.WriteMessage(LogMessageType.Information, LogTag, "ClientRegistered", $"Machine registered, claim it by visiting: {registerClientData.RegistrationData.ClaimLink}");
+                    // The claim link is all that is needed to claim the machine, so it is only written to the console.
+                    // The log can end up where others can read it, such as the Windows event log or syslog.
+                    var agentExecutable = PackageHelper.GetExecutableName(PackageHelper.NamedExecutable.Agent);
+                    Log.WriteMessage(LogMessageType.Information, LogTag, "ClientRegistered", $"Machine registered and waiting to be claimed. The claim link is only written to the console. To claim the machine, run \"{agentExecutable} register\" in a terminal and open the link it shows, then restart the agent. Alternatively, start the agent with a pre-authorized registration link from the console, using --agent-registration-url.");
+                    Console.WriteLine($"Claim the machine by visiting: {registerClientData.RegistrationData.ClaimLink}");
 
                     try
                     {
@@ -610,6 +675,12 @@ public static class Program
                 if (claimedClientData.Settings != null && claimedClientData.Settings.Count > 0)
                     await OnControlAsync(KeepRemoteConnection.ControlMessage.CreateSettingsControlMessage(claimedClientData.Settings));
             }
+        }
+        else if (settings.Key != null && !settings.Key.IsBlacklisted && !Settings.IsEncrypted(settingsFile))
+        {
+            // A file written before there was a key is encrypted the first time it is read with one
+            Log.WriteMessage(LogMessageType.Information, LogTag, "AgentSettingsEncrypted", "Encrypting the agent settings file");
+            settings.Save();
         }
 
         return settings;
@@ -683,7 +754,8 @@ public static class Program
             EncodeOption("--settings-encryption-key", settingsEncryptionKey),
             EncodeOption("--webservice-disable-api-extensions", string.Join(",", disabledExtensions)),
             EncodeOption($"--{DataFolderManager.ALLOW_INSECURE_DATAFOLDER_OPTION}", agentConfig.AllowInsecureDatafolder.ToString()),
-            EncodeOption("--reduced-reporting", agentConfig.ReducedReporting?.ToString())
+            EncodeOption("--reduced-reporting", agentConfig.ReducedReporting?.ToString()),
+            EncodeOption($"--{Library.Utility.OAuthServerAllowList.OAUTH_ALLOWED_SERVERS_OPTION}", agentConfig.OAuthAllowedServers)
             }
             .WhereNotNullOrWhiteSpace()
             .ToArray();

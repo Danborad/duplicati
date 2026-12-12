@@ -307,10 +307,16 @@ namespace Duplicati.Library.Backend
 
             var auth = AuthOptionsHelper.ParseWithAlias(options, uri.Username, uri.Password, AUTH_USERNAME_OPTION, AUTH_PASSWORD_OPTION);
 
-            if (!auth.HasUsername)
-                throw new UserInformationException(Strings.S3Backend.NoAMZUserIDError, "S3NoAmzUserID");
-            if (!auth.HasPassword)
-                throw new UserInformationException(Strings.S3Backend.NoAMZKeyError, "S3NoAmzKey");
+            // A role assumed with a web identity token needs no access key
+            var usesWebIdentity = !string.IsNullOrWhiteSpace(options.GetValueOrDefault(S3AwsClient.S3_WEB_IDENTITY_TOKEN_FILE_OPTION))
+                && !string.IsNullOrWhiteSpace(options.GetValueOrDefault(S3AwsClient.S3_ASSUME_ROLE_ARN_OPTION));
+            if (!usesWebIdentity)
+            {
+                if (!auth.HasUsername)
+                    throw new UserInformationException(Strings.S3Backend.NoAMZUserIDError, "S3NoAmzUserID");
+                if (!auth.HasPassword)
+                    throw new UserInformationException(Strings.S3Backend.NoAMZKeyError, "S3NoAmzKey");
+            }
 
             var useSSL = Utility.Utility.ParseBoolOption(options, SSL_OPTION);
             options.TryGetValue(LOCATION_OPTION, out var locationConstraint);
@@ -335,10 +341,6 @@ namespace Duplicati.Library.Backend
             m_pointInTime = PointInTimeOptionsHelper.Parse(options);
             (m_archiveRestoreDays, m_archiveRestoreTier) = ParseArchiveRestoreOptions(options);
 
-            // Auto-disable DNS lookup for non-AWS configurations
-            if (!options.ContainsKey("s3-ext-forcepathstyle") && !hostname.EndsWith(".amazonaws.com", StringComparison.OrdinalIgnoreCase))
-                options["s3-ext-forcepathstyle"] = "true";
-
             // Check if hostname is actually an URL
             if (System.Uri.IsWellFormedUriString(hostname, UriKind.Absolute))
             {
@@ -357,34 +359,50 @@ namespace Duplicati.Library.Backend
             if (hostname.Contains('/') || hostname.Contains('\\'))
                 throw new UserInformationException(Strings.S3Backend.NoPathAllowedInEndpointError, "S3NoPathInEndpoint");
 
+            // Auto-disable DNS lookup for non-AWS configurations
+            if (!options.ContainsKey("s3-ext-forcepathstyle") && !IsAwsHost(hostname))
+                options["s3-ext-forcepathstyle"] = "true";
+
+            // Many S3-compatible providers reject chunked (streaming) uploads, such as
+            // Wasabi, Cloudflare R2, Alibaba OSS and Oracle OCI. The upload hash is computed
+            // before the upload anyway, so a plain signed upload costs nothing extra.
+            if (!options.ContainsKey(S3_DISABLE_CHUNK_ENCODING_OPTION) && !IsAwsHost(hostname))
+                options[S3_DISABLE_CHUNK_ENCODING_OPTION] = "true";
+
 
             var s3ClientOptionValue = options.GetValueOrDefault(S3_CLIENT_OPTION);
 
-            (var awsID, var awsKey) = auth.GetCredentials();
+            (var awsID, var awsKey) = usesWebIdentity ? (auth.Username, auth.Password) : auth.GetCredentials();
             var lockMode = options.GetValueOrDefault(S3_LOCK_MODE_OPTION, "governance") ?? "governance";
 
-            if (string.IsNullOrWhiteSpace(s3ClientOptionValue) || string.Equals(s3ClientOptionValue, "aws", StringComparison.OrdinalIgnoreCase))
+            if (string.Equals(s3ClientOptionValue, "minio", StringComparison.OrdinalIgnoreCase))
             {
-                var disableChunkEncoding = Utility.Utility.ParseBoolOption(options, S3_DISABLE_CHUNK_ENCODING_OPTION);
-                var disablePayloadSigning = Utility.Utility.ParseBoolOption(options, S3_DISABLE_PAYLOAD_SIGNING_OPTION);
-                m_s3Client = new S3AwsClient(awsID, awsKey, locationConstraint, hostname, storageClass, useSSL, disableChunkEncoding, disablePayloadSigning, timeout, options, lockMode, authenticationRegion);
+                // The Minio client was removed, so a saved --s3-client=minio uses the AWS client.
+                // The Minio client listed with the v2 API unless told otherwise, so keep that.
+                Logging.Log.WriteWarningMessage(LOGTAG, "S3MinioClientRemoved", null, Strings.S3Backend.MinioClientRemovedWarning(S3_CLIENT_OPTION));
+                if (!options.ContainsKey(S3AwsClient.S3_LIST_API_VERSION_OPTION) && !options.ContainsKey(S3AwsClient.S3_LEGACY_LIST_API_VERSION_OPTION))
+                    options[S3AwsClient.S3_LIST_API_VERSION_OPTION] = "v2";
             }
-            else if (string.Equals(s3ClientOptionValue, "minio", StringComparison.OrdinalIgnoreCase))
-            {
-                // Refuse here rather than on the first read, so the mismatch is reported when the backend is created
-                if (m_pointInTime.HasValue)
-                    throw S3MinioClient.CreatePointInTimeNotSupportedException();
-
-                // The Minio client signs with the access key, so it would reach the bucket without the role
-                if (!string.IsNullOrWhiteSpace(options.GetValueOrDefault(S3AwsClient.S3_ASSUME_ROLE_ARN_OPTION)))
-                    throw new UserInformationException(Strings.S3Backend.AssumeRoleNotSupportedByMinioError(S3AwsClient.S3_ASSUME_ROLE_ARN_OPTION, S3_CLIENT_OPTION), "S3AssumeRoleNotSupportedByMinio");
-
-                m_s3Client = new S3MinioClient(awsID, awsKey, locationConstraint, hostname, storageClass, useSSL, timeout, options, lockMode, authenticationRegion);
-            }
-            else
+            else if (!string.IsNullOrWhiteSpace(s3ClientOptionValue) && !string.Equals(s3ClientOptionValue, "aws", StringComparison.OrdinalIgnoreCase))
             {
                 throw new UserInformationException(Strings.S3Backend.UnknownS3ClientError(s3ClientOptionValue), "UnknownS3Client");
             }
+
+            var disableChunkEncoding = Utility.Utility.ParseBoolOption(options, S3_DISABLE_CHUNK_ENCODING_OPTION);
+            var disablePayloadSigning = Utility.Utility.ParseBoolOption(options, S3_DISABLE_PAYLOAD_SIGNING_OPTION);
+            m_s3Client = new S3AwsClient(awsID, awsKey, locationConstraint, hostname, storageClass, useSSL, disableChunkEncoding, disablePayloadSigning, timeout, options, lockMode, authenticationRegion);
+        }
+
+        /// <summary>
+        /// Checks whether a server name is an Amazon S3 endpoint, with or without a port
+        /// </summary>
+        /// <param name="hostname">The server name, without scheme or path</param>
+        /// <returns>True for Amazon S3, including the China regions</returns>
+        internal static bool IsAwsHost(string hostname)
+        {
+            var host = hostname.Split(':')[0].TrimEnd('.');
+            return host.EndsWith(".amazonaws.com", StringComparison.OrdinalIgnoreCase)
+                || host.EndsWith(".amazonaws.com.cn", StringComparison.OrdinalIgnoreCase);
         }
 
         /// <summary>
@@ -653,6 +671,7 @@ namespace Duplicati.Library.Backend
                     new CommandLineArgument(S3AwsClient.S3_ASSUME_ROLE_SESSION_NAME_OPTION, CommandLineArgument.ArgumentType.String, Strings.S3Backend.AssumeRoleSessionNameDescriptionShort, Strings.S3Backend.AssumeRoleSessionNameDescriptionLong(S3AwsClient.S3_ASSUME_ROLE_ARN_OPTION), S3AssumeRoleCredentials.DEFAULT_SESSION_NAME),
                     new CommandLineArgument(S3AwsClient.S3_ASSUME_ROLE_EXTERNAL_ID_OPTION, CommandLineArgument.ArgumentType.Password, Strings.S3Backend.AssumeRoleExternalIdDescriptionShort, Strings.S3Backend.AssumeRoleExternalIdDescriptionLong(S3AwsClient.S3_ASSUME_ROLE_ARN_OPTION)),
                     new CommandLineArgument(S3AwsClient.S3_STS_ENDPOINT_OPTION, CommandLineArgument.ArgumentType.String, Strings.S3Backend.StsEndpointDescriptionShort, Strings.S3Backend.StsEndpointDescriptionLong(S3AwsClient.S3_ASSUME_ROLE_ARN_OPTION)),
+                    new CommandLineArgument(S3AwsClient.S3_WEB_IDENTITY_TOKEN_FILE_OPTION, CommandLineArgument.ArgumentType.Path, Strings.S3Backend.WebIdentityTokenFileDescriptionShort, Strings.S3Backend.WebIdentityTokenFileDescriptionLong(S3AwsClient.S3_ASSUME_ROLE_ARN_OPTION, S3AwsClient.S3_STS_ENDPOINT_OPTION)),
                     new CommandLineArgument(S3AwsClient.S3_SERVER_SIDE_ENCRYPTION_OPTION, CommandLineArgument.ArgumentType.Enumeration, Strings.S3Backend.S3ServerSideEncryptionDescriptionShort, Strings.S3Backend.S3ServerSideEncryptionDescriptionLong(S3AwsClient.S3_SERVER_SIDE_ENCRYPTION_KMS_KEY_ID_OPTION), "none", null, ["none", S3AwsClient.SSE_S3, S3AwsClient.SSE_KMS]),
                     new CommandLineArgument(S3AwsClient.S3_SERVER_SIDE_ENCRYPTION_KMS_KEY_ID_OPTION, CommandLineArgument.ArgumentType.String, Strings.S3Backend.S3ServerSideEncryptionKmsKeyIdDescriptionShort, Strings.S3Backend.S3ServerSideEncryptionKmsKeyIdDescriptionLong(S3AwsClient.S3_SERVER_SIDE_ENCRYPTION_OPTION)),
                     .. TimeoutOptionsHelper.GetOptions(),
