@@ -1,0 +1,1 @@
+import{b as po}from"./chunk-CE-tEYHD.js";function r(n){if(!n)return``;let t=po(n)||n.split(`://`)[0],e=``;try{let o=new URL(n);e=decodeURIComponent(`${o.host}${o.pathname}`).replace(/\/+$/,``)}catch{}return e?`${t} \u2014 ${e}`:t}export{r as t};

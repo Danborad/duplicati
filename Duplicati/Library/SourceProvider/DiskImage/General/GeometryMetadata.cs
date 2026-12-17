@@ -153,9 +153,26 @@ public class PartitionTableGeometry
     public int HeaderSize { get; set; }
 
     /// <summary>
+    /// For GPT: the disk GUID from the GPT header. Windows boot configuration
+    /// (BCD) refers to the system disk by this GUID, so it must be restored
+    /// for the restored system to boot. Null for backups made before it was recorded.
+    /// </summary>
+    public Guid? DiskGuid { get; set; }
+
+    /// <summary>
     /// For MBR: the size of the MBR in bytes (typically 512).
     /// </summary>
     public int MbrSize { get; set; }
+
+    /// <summary>
+    /// The first 446 bytes of the master boot record, that is the boot code, the
+    /// disk signature (offset 440) and the reserved bytes. Without them a BIOS
+    /// system cannot boot, and Windows boot configuration refers to an MBR disk
+    /// by its signature. For GPT this is the protective MBR, where boot loaders
+    /// such as GRUB put their first stage to boot a GPT disk on a BIOS system.
+    /// Null for backups made before it was recorded.
+    /// </summary>
+    public byte[]? BootCode { get; set; }
 }
 
 /// <summary>
@@ -202,6 +219,36 @@ public class PartitionGeometry
     /// The partition table type this partition belongs to.
     /// </summary>
     public PartitionTableType TableType { get; set; }
+
+    /// <summary>
+    /// For MBR: whether the partition is marked active (bootable). The MBR boot
+    /// code of a BIOS system starts the active partition. Null for GPT and for
+    /// backups made before it was recorded.
+    /// </summary>
+    public bool? Bootable { get; set; }
+
+    /// <summary>
+    /// For MBR primary partitions: the partition type byte from the partition table,
+    /// for example 0x27 for a hidden Windows recovery partition or 0x83 for Linux.
+    /// It cannot be derived from the filesystem type. Null for GPT, for logical
+    /// partitions and for backups made before it was recorded.
+    /// </summary>
+    public byte? MbrTypeByte { get; set; }
+
+    /// <summary>
+    /// For GPT: the partition type GUID from the partition table. <see cref="Type"/>
+    /// only covers the well-known types, so other types, such as the Linux root and
+    /// home partitions, cannot be derived from it. Null for MBR and for backups made
+    /// before it was recorded.
+    /// </summary>
+    public Guid? GptTypeGuid { get; set; }
+
+    /// <summary>
+    /// For GPT: the attribute bits from the partition table, for example "required
+    /// partition" and "no drive letter" on a Windows recovery partition. Null for
+    /// MBR and for backups made before they were recorded.
+    /// </summary>
+    public long? GptAttributes { get; set; }
 }
 
 /// <summary>

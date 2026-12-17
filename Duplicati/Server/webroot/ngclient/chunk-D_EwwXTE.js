@@ -1,1 +1,0 @@
-var t=[{path:``,loadComponent:()=>import(`./chunk-D4eb515Q.js`),children:[{path:``,redirectTo:`stored`,pathMatch:`full`},{path:`stored`,loadComponent:()=>import(`./chunk-CugVZtiP.js`)},{path:`live`,loadComponent:()=>import(`./chunk-wdQAh2zG.js`)}]}];export{t as default};

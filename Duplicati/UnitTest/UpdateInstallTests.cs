@@ -131,6 +131,51 @@ namespace Duplicati.UnitTest
             Assert.IsFalse(UpdateInstallSupport.Evaluate("win-x64-gui.deb", service, true, false, true).Supported);
         }
 
+        [Test]
+        public void RestartNeedsNoUpdateChecksOrRoot()
+        {
+            var headless = MakeHost(SupervisorKind.None, false, null, null);
+            // A restart installs nothing, so a root package on a headless host can be restarted
+            Assert.IsTrue(UpdateInstallSupport.EvaluateRestart("linux-x64-gui.deb", headless, helperExists: true, isPrivileged: false).Supported);
+            // A development build has no package, but the running program can still be started again
+            Assert.IsTrue(UpdateInstallSupport.EvaluateRestart("debug", headless, helperExists: true, isPrivileged: false).Supported);
+            Assert.IsTrue(UpdateInstallSupport.EvaluateRestart("win-x64-gui.msi", MakeHost(SupervisorKind.WindowsService, false, null, null), helperExists: true, isPrivileged: true).Supported);
+        }
+
+        [TestCase("linux-x64-gui.docker")]
+        [TestCase("linux-arm64-gui.spk")]
+        [TestCase("linux-x64-gui.qpkg")]
+        public void RestartIsLeftToTheExternalSupervisor(string packageTypeId)
+        {
+            var support = UpdateInstallSupport.EvaluateRestart(packageTypeId, MakeHost(SupervisorKind.None, true, null, null), helperExists: true, isPrivileged: true);
+            Assert.IsFalse(support.Supported);
+            Assert.IsFalse(string.IsNullOrWhiteSpace(support.Reason));
+        }
+
+        [Test]
+        public void RestartPreconditionsAreChecked()
+        {
+            var host = MakeHost(SupervisorKind.None, true, null, null);
+            Assert.IsFalse(UpdateInstallSupport.EvaluateRestart("linux-x64-gui.zip", host, helperExists: false, isPrivileged: false).Supported, "no helper");
+            Assert.IsFalse(UpdateInstallSupport.EvaluateRestart("linux-x64-gui.appimage", host, true, false).Supported, "appimage without a path");
+            Assert.IsFalse(UpdateInstallSupport.EvaluateRestart("linux-x64-gui.zip", host with { ProcessPath = "" }, true, false).Supported, "nothing to start again");
+
+            Assert.IsFalse(UpdateInstallSupport.EvaluateRestart("linux-x64-gui.deb", MakeHost(SupervisorKind.Systemd, false, null, null), true, true).Supported);
+            Assert.IsTrue(UpdateInstallSupport.EvaluateRestart("linux-x64-gui.deb", MakeHost(SupervisorKind.Systemd, false, "/usr/bin/systemd-run", null), true, true).Supported);
+        }
+
+        [Test]
+        public void RestartThroughASupervisorNeedsPrivileges()
+        {
+            var systemUnit = MakeHost(SupervisorKind.Systemd, false, "/usr/bin/systemd-run", null);
+            Assert.IsFalse(UpdateInstallSupport.EvaluateRestart("linux-x64-gui.deb", systemUnit, true, false).Supported, "a system unit cannot be stopped without root");
+            Assert.IsTrue(UpdateInstallSupport.EvaluateRestart("linux-x64-gui.deb", systemUnit with { SystemdUserUnit = true }, true, false).Supported, "a user unit belongs to its user");
+
+            var service = MakeHost(SupervisorKind.WindowsService, false, null, null);
+            Assert.IsFalse(UpdateInstallSupport.EvaluateRestart("win-x64-gui.msi", service, true, false).Supported, "the service could not be started again");
+            Assert.IsTrue(UpdateInstallSupport.EvaluateRestart("win-x64-gui.msi", service, true, true).Supported);
+        }
+
         [TestCase("/system.slice/duplicati.service", "duplicati.service", false)]
         [TestCase("/user.slice/user-1000.slice/user@1000.service/app.slice/duplicati.service", "duplicati.service", true)]
         [TestCase("/user.slice/user-1000.slice/session-2.scope", null, false)]
@@ -308,6 +353,89 @@ namespace Duplicati.UnitTest
             Assert.IsFalse(serverResult!.Success);
             Assert.AreEqual("install", serverResult.Stage);
             CollectionAssert.AreEqual(new[] { "/tmp/x.old" }, serverResult.CleanupPaths);
+        }
+
+        [Test]
+        public void MsiPropertyValuesAreQuotedTheWayMsiexecExpects()
+        {
+            var args = MsiInstaller.BuildArguments(
+                @"C:\Users\Some User\AppData\Roaming\Duplicati\updates\duplicati.msi",
+                @"C:\Users\Some User\AppData\Roaming\Duplicati\updates\helper-1\msiexec.log",
+                new Dictionary<string, string>
+                {
+                    ["INSTALLLOCATION"] = @"C:\Program Files\Duplicati 2",
+                    ["ADDLOCAL"] = "DuplicatiCore,DuplicatiServiceFeature",
+                    ["QUOTED"] = "a \"b\" c",
+                });
+
+            Assert.AreEqual(
+                @"/i ""C:\Users\Some User\AppData\Roaming\Duplicati\updates\duplicati.msi"" /qn /norestart"
+                + @" /l*v ""C:\Users\Some User\AppData\Roaming\Duplicati\updates\helper-1\msiexec.log"""
+                + @" REBOOT=ReallySuppress"
+                + @" INSTALLLOCATION=""C:\Program Files\Duplicati 2"""
+                + @" ADDLOCAL=""DuplicatiCore,DuplicatiServiceFeature"""
+                + @" QUOTED=""a """"b"""" c""",
+                args);
+        }
+
+        [TestCase("")]
+        [TestCase("/x")]
+        [TestCase("A B")]
+        [TestCase("A=B")]
+        [TestCase("A\"B")]
+        [TestCase("1A")]
+        public void MsiPropertyNamesThatAreNotIdentifiersAreRefused(string name)
+        {
+            Assert.Throws<ArgumentException>(() => MsiInstaller.BuildArguments(
+                @"C:\updates\duplicati.msi",
+                @"C:\updates\msiexec.log",
+                new Dictionary<string, string> { [name] = "1" }));
+        }
+
+        [Test]
+        public void MsiexecIsStartedWithoutALogWhenThereIsNoLogFolder()
+            => Assert.AreEqual(
+                @"/i ""C:\updates\duplicati.msi"" /qn /norestart REBOOT=ReallySuppress",
+                MsiInstaller.BuildArguments(@"C:\updates\duplicati.msi", null, new Dictionary<string, string>()));
+
+        [Test]
+        public void MsiPackagePathsMustBeOnALocalDrive()
+        {
+            Assert.AreEqual(@"C:\updates\duplicati.msi", MsiInstaller.StripDrivePrefix(@"\\?\C:\updates\duplicati.msi"));
+            Assert.Throws<IOException>(() => MsiInstaller.StripDrivePrefix(@"\\?\UNC\server\share\duplicati.msi"));
+            Assert.Throws<IOException>(() => MsiInstaller.StripDrivePrefix(@"\\server\share\duplicati.msi"));
+            Assert.Throws<IOException>(() => MsiInstaller.StripDrivePrefix(@"\\?\Volume{00000000-0000-0000-0000-000000000000}\duplicati.msi"));
+        }
+
+        [Test]
+        [Platform("Win")]
+        public void MsiPackagePathIsResolvedThroughAJunction()
+        {
+            if (!OperatingSystem.IsWindows())
+                return;
+
+            using var tmp = new TempFolder();
+            var target = Path.Combine(tmp, "target");
+            var other = Path.Combine(tmp, "other");
+            var junction = Path.Combine(tmp, "updates");
+            Directory.CreateDirectory(target);
+            Directory.CreateDirectory(other);
+            File.WriteAllText(Path.Combine(target, "duplicati.msi"), "target");
+            File.WriteAllText(Path.Combine(other, "duplicati.msi"), "other");
+
+            var io = new Duplicati.Library.Common.IO.SystemIOWindows();
+            io.CreateJunction(junction, target);
+            var packagePath = Path.Combine(junction, "duplicati.msi");
+
+            using var hold = new FileStream(packagePath, FileMode.Open, FileAccess.Read, FileShare.Read);
+            var resolved = MsiInstaller.ResolveLocalPath(hold.SafeFileHandle);
+
+            Directory.Delete(junction);
+            io.CreateJunction(junction, other);
+
+            Assert.AreEqual("other", File.ReadAllText(packagePath), "The junction should point to the other folder");
+            Assert.AreEqual("target", File.ReadAllText(resolved));
+            Assert.Throws<IOException>(() => Directory.Move(target, target + "-moved"), "The folder should be held by the open package");
         }
 
         private const string PackageTypeId = "linux-x64-gui.zip";
@@ -614,7 +742,8 @@ namespace Duplicati.UnitTest
                 UpdatesFolder: updatesFolder,
                 MsiProperties: new Dictionary<string, string>(),
                 PortableMode: false,
-                FinalCheck: () => null);
+                FinalCheck: () => null,
+                RestartOnly: false);
 
             var launched = UpdateHelperLauncher.LaunchAsync(request, messages.Add, CancellationToken.None).Await();
             Assert.Greater(launched.HelperPid, 0);
@@ -662,6 +791,124 @@ namespace Duplicati.UnitTest
             Assert.IsTrue(helperTask.Wait(TimeSpan.FromSeconds(30)));
             Assert.IsNull(helperTask.Result);
             return reply.Reason ?? "";
+        }
+
+        /// <summary>
+        /// Creates a restart job; there is no package
+        /// </summary>
+        private static HelperJob MakeRestartJob(string root, HelperRestart restart)
+            => new HelperJob
+            {
+                InstallDir = root + Path.DirectorySeparatorChar,
+                TargetVersion = "2.2.0.99",
+                CurrentVersion = "2.2.0.99",
+                Restart = restart,
+                RestartOnly = true,
+                ResultFile = Path.Combine(root, "restart-result.json"),
+                MarkerFolder = root,
+                WaitForStartTimeoutSeconds = 30,
+            };
+
+        /// <summary>
+        /// Drives the handshake with a job the helper should accept, and returns what the helper will perform
+        /// </summary>
+        private static (HelperJob Job, IInstaller Installer) AcceptedJobFor(HelperJob job)
+        {
+            var pipeName = "dup-test-" + Guid.NewGuid().ToString("N").Substring(0, 8);
+            using var pipe = new NamedPipeServerStream(pipeName, PipeDirection.InOut, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
+            using var log = new HelperLog();
+            var session = new HelperSession(log);
+            var helperTask = Task.Run(() => session.Handshake(pipeName, "x"));
+
+            pipe.WaitForConnectionAsync().Wait(TimeSpan.FromSeconds(30));
+            using var reader = new StreamReader(pipe, Encoding.UTF8, false, 4096, leaveOpen: true);
+            using var writer = new StreamWriter(pipe, new UTF8Encoding(false), 4096, leaveOpen: true) { AutoFlush = true, NewLine = "\n" };
+            reader.ReadLine();
+
+            var serverJob = JsonSerializer.Deserialize<UpdateJob>(JsonSerializer.Serialize(job, HelperJsonContext.Default.UpdateJob))!;
+            writer.WriteLine(JsonSerializer.Serialize(new HelperMessage { Type = UpdateHelperProtocol.TypeJob, ProtocolVersion = UpdateHelperProtocol.ProtocolVersion, Pid = Environment.ProcessId, Job = serverJob }));
+
+            var reply = JsonSerializer.Deserialize<HelperMessage>(reader.ReadLine()!)!;
+            Assert.AreEqual(UpdateHelperProtocol.TypeReady, reply.Type, reply.Reason ?? "");
+            writer.WriteLine(JsonSerializer.Serialize(new HelperMessage { Type = UpdateHelperProtocol.TypeGo, ProtocolVersion = UpdateHelperProtocol.ProtocolVersion, Pid = Environment.ProcessId }));
+
+            Assert.IsTrue(helperTask.Wait(TimeSpan.FromSeconds(30)));
+            Assert.IsNotNull(helperTask.Result, "the helper should have accepted the job");
+            return helperTask.Result!.Value;
+        }
+
+        [Test]
+        public void HelperAcceptsARestartJobWithoutAPackage()
+        {
+            using var tmp = new Library.Utility.TempFolder();
+            var job = MakeRestartJob(tmp, new HelperRestart { Kind = HelperProtocol.RestartSpawn, Executable = "/opt/duplicati/duplicati-server" });
+
+            var accepted = AcceptedJobFor(job);
+            Assert.IsTrue(accepted.Job.RestartOnly);
+            Assert.IsInstanceOf<RestartOnlyInstaller>(accepted.Installer, "a restart must not get a package installer");
+        }
+
+        [Test]
+        public void HelperRefusesARestartJobWithNothingToStart()
+        {
+            using var tmp = new Library.Utility.TempFolder();
+            var reason = AbortReasonFor(MakeRestartJob(tmp, new HelperRestart { Kind = HelperProtocol.RestartNone }));
+            StringAssert.Contains("how to start", reason);
+        }
+
+        /// <summary>
+        /// Performs a restart whose new instance exits with an error: the helper reports the failed start,
+        /// and nothing in the install folder is touched
+        /// </summary>
+        [Test]
+        public void HelperRestartReportsAFailedStartWithoutInstalling()
+        {
+            using var tmp = new Library.Utility.TempFolder();
+            var installDir = CreateInstallDir(tmp, "duplicati", "old");
+            var (exe, args) = OperatingSystem.IsWindows()
+                ? (Path.Combine(Environment.SystemDirectory, "cmd.exe"), new[] { "/c", "exit 3" })
+                : ("/bin/sh", new[] { "-c", "exit 3" });
+            var job = MakeRestartJob(tmp, new HelperRestart { Kind = HelperProtocol.RestartSpawn, Executable = exe, Arguments = args });
+
+            using var log = new HelperLog();
+            var ok = new HelperSession(log).Perform(job, new RestartOnlyInstaller(), DateTime.UtcNow);
+
+            Assert.IsFalse(ok);
+            var result = PendingInstallStore.ReadResult(job.ResultFile);
+            Assert.IsNotNull(result);
+            Assert.AreEqual("start", result!.Stage);
+            StringAssert.Contains("exited with code 3", result.Error ?? "");
+            Assert.IsFalse(result.RolledBack);
+            Assert.AreEqual("old", File.ReadAllText(Path.Combine(installDir, "duplicati-server")));
+        }
+
+        [Test]
+        public void RestartJobCarriesNoPackageAndKeepsTheTrayIcon()
+        {
+            var host = MakeHost(SupervisorKind.WindowsService, false, null, null);
+            var request = UpdateLaunchRequest.ForRestart("2.2.0.99", "win-x64-gui.msi", host, "C:\\Program Files\\Duplicati 2", "helper.exe", "C:\\data\\updates", false, () => null);
+            var job = UpdateHelperLauncher.CreateJob(request, "C:\\data\\updates\\helper-1");
+
+            Assert.IsTrue(job.RestartOnly);
+            Assert.AreEqual("", job.PackagePath);
+            Assert.AreEqual("", job.SignedManifest);
+            Assert.AreEqual("2.2.0.99", job.TargetVersion);
+            Assert.AreEqual(job.CurrentVersion, job.TargetVersion);
+            // An MSI install closes the tray icon in service mode; a restart replaces no files
+            Assert.IsEmpty(job.TerminateProcessNames);
+            Assert.AreEqual(HelperProtocol.RestartWindowsService, job.Restart.Kind);
+            Assert.AreEqual("Duplicati", job.Restart.WindowsServiceName);
+            CollectionAssert.AreEqual(new[] { Environment.ProcessId }, job.WaitPids);
+        }
+
+        [Test]
+        public void PendingRestartRecordRoundTrips()
+        {
+            using var tmp = new Library.Utility.TempFolder();
+            PendingInstallStore.Write(tmp, new PendingInstallRecord { TargetVersion = "2.2.0.99", PreviousVersion = "2.2.0.99", RestartOnly = true });
+            var read = PendingInstallStore.Read(tmp);
+            Assert.IsNotNull(read);
+            Assert.IsTrue(read!.RestartOnly);
         }
 
         [Test]
@@ -926,6 +1173,83 @@ namespace Duplicati.UnitTest
             }
 
             return dmg;
+        }
+
+        /// <summary>
+        /// Creates an executable script in a folder
+        /// </summary>
+        private static void CreateExecutable(string folder, string name, string body)
+        {
+            var path = Path.Combine(folder, name);
+            File.WriteAllText(path, "#!/bin/sh\n" + body + "\n");
+            if (!OperatingSystem.IsWindows())
+                File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        }
+
+        [Test]
+        public void SystemFoldersAreSearchedBeforeThePath()
+        {
+            if (OperatingSystem.IsWindows())
+                Assert.Ignore("Uses the Unix system folders");
+
+            using var tempFolder = new TempFolder();
+            string tmp = tempFolder;
+            var onlyInPath = "duplicati-test-" + Guid.NewGuid().ToString("N");
+            CreateExecutable(tmp, "sh", "exit 1");
+            CreateExecutable(tmp, onlyInPath, "exit 1");
+
+            var previous = Environment.GetEnvironmentVariable("PATH");
+            try
+            {
+                Environment.SetEnvironmentVariable("PATH", tmp + ":" + previous);
+
+                var system = Shell.FindSystem("sh");
+                Assert.IsTrue(system == "/usr/bin/sh" || system == "/bin/sh", $"Found {system}");
+                Assert.AreEqual(system, Shell.Find("sh"));
+                Assert.AreEqual(system, HostEnvironment.FindExecutable("sh"));
+
+                // The package tools are only looked up in the system folders
+                Assert.IsNull(Shell.FindSystem(onlyInPath));
+                Assert.AreEqual(Path.Combine(tmp, onlyInPath), Shell.Find(onlyInPath));
+                Assert.AreEqual(Path.Combine(tmp, onlyInPath), HostEnvironment.FindExecutable(onlyInPath));
+            }
+            finally
+            {
+                Environment.SetEnvironmentVariable("PATH", previous);
+            }
+        }
+
+        [Test]
+        public void InstallScriptUsesAFixedPath()
+        {
+            if (OperatingSystem.IsWindows())
+                Assert.Ignore("Runs a /bin/sh script");
+
+            using var tempFolder = new TempFolder();
+            string tmp = tempFolder;
+            var bin = Path.Combine(tmp, "bin");
+            Directory.CreateDirectory(bin);
+            var marker = Path.Combine(tmp, "path-command-was-run");
+            foreach (var name in new[] { "mktemp", "cp", "sha256sum", "rm", "rmdir", "cat" })
+                CreateExecutable(bin, name, $"echo {name} >> '{marker}'; exit 1");
+
+            var package = Path.Combine(tmp, "package.deb");
+            File.WriteAllText(package, "package content");
+            var job = new HelperJob
+            {
+                PackagePath = package,
+                PackageSha256 = Convert.ToBase64String(SHA256.HashData(File.ReadAllBytes(package))),
+            };
+
+            // The install command is run with the same PATH as the rest of the script
+            var script = ElevatedPackage.BuildScript(job, "deb", $"cat {ElevatedPackage.PackageVariable}", "");
+            using var log = new HelperLog();
+            var environment = new Dictionary<string, string> { ["PATH"] = bin + ":" + Environment.GetEnvironmentVariable("PATH") };
+            var result = Shell.Run(log, "/bin/sh", ["-c", script], environment, TimeSpan.FromMinutes(1));
+
+            Assert.IsFalse(File.Exists(marker), "A command from the inherited PATH was run");
+            Assert.IsTrue(result.Success, result.StdErr);
+            Assert.AreEqual("package content", result.StdOut.Trim());
         }
 
         [Test]

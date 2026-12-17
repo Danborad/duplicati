@@ -980,7 +980,7 @@ namespace Duplicati.Library.Main.Operation.Backup
                 if (OperatingSystem.IsWindows())
                     return WindowsLinkCount.Get(entry.Path) > 1;
                 if (OperatingSystem.IsMacOS() || OperatingSystem.IsLinux())
-                    return PosixFile.GetHardlinkCount(entry.Path) > 1;
+                    return PosixFile.GetHardlinkCount(new PathString(entry.Path)) > 1;
 
                 throw new InvalidOperationException("OS is not supported?");
             }
@@ -1258,6 +1258,20 @@ namespace Duplicati.Library.Main.Operation.Backup
             // Do the course pre-filtering first
             if (!PreFilterSourceEntry(entry, blacklistPaths))
                 return false;
+
+            // An entry whose name is not valid UTF-8 cannot be read, so it is never backed up.
+            // Warn about it only if the filters would have included it
+            if (entry is Snapshots.UndecodableNameEntry)
+            {
+                if ((fileAttributeFilter & entry.Attributes) == 0
+                    && (exclusionFiles == null || !exclusionFiles.IsExcluded(entry))
+                    && Library.Utility.FilterExpression.Matches(enumeratefilter, entry.Path, out _))
+                    Logging.Log.WriteWarningMessage(FILTER_LOGTAG, "UndecodableName", null, "Cannot back up {0}, its name is probably not valid UTF-8", entry.Path);
+                else
+                    Logging.Log.WriteVerboseMessage(FILTER_LOGTAG, "ExcludingUndecodableName", "Excluding path with a name that is probably not valid UTF-8: {0}", entry.Path);
+
+                return false;
+            }
 
             // Never exclude the root entries
             if (entry.IsRootEntry)

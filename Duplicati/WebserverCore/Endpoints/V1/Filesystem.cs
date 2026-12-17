@@ -25,6 +25,7 @@ using Duplicati.Server;
 using Duplicati.WebserverCore.Abstractions;
 using Duplicati.WebserverCore.Exceptions;
 using Microsoft.AspNetCore.Mvc;
+using PathString = Duplicati.Library.Common.IO.PathString;
 
 namespace Duplicati.WebserverCore.Endpoints.V1;
 
@@ -320,7 +321,7 @@ public class Filesystem : IEndpointV1
         List<string> entries;
         try
         {
-            entries = SystemIO.IO_OS.EnumerateFileSystemEntries(entrypath).ToList();
+            entries = SystemIO.IO_OS.EnumerateFileSystemEntries(new PathString(entrypath)).ToList();
         }
         catch (UnauthorizedAccessException)
         {
@@ -337,7 +338,7 @@ public class Filesystem : IEndpointV1
 
         FileAttributes safeGetAttributes(string p)
         {
-            try { return SystemIO.IO_OS.GetFileAttributes(p); }
+            try { return SystemIO.IO_OS.GetFileAttributes(new PathString(p)); }
             catch { return FileAttributes.Normal; }
         }
 
@@ -399,7 +400,7 @@ public class Filesystem : IEndpointV1
                     // resolvedpath is the path of the entry when it is listed below a special folder
                     // such as %HOME%, and is not needed otherwise, so the link target has its own field
                     resolvedpath = null,
-                    symlinkTarget = isSymlink ? SystemIO.IO_OS.GetSymlinkTarget(s) : null
+                    symlinkTarget = isSymlink ? SystemIO.IO_OS.GetSymlinkTarget(new PathString(s)) : null
                 };
             }
             catch

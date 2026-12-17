@@ -191,7 +191,7 @@ namespace Duplicati.Library.Backend
                 {
                     try
                     {
-                        if (systemIO.DirectoryExists(p) && (markerfile == null || systemIO.FileExists(systemIO.PathCombine(p, markerfile))))
+                        if (systemIO.DirectoryExists(new PathString(p)) && (markerfile == null || systemIO.FileExists(new PathString(systemIO.PathCombine(p, markerfile)))))
                         {
                             path = p;
                             break;
@@ -258,7 +258,7 @@ namespace Duplicati.Library.Backend
         {
             PreAuthenticate();
 
-            if (!systemIO.DirectoryExists(m_path))
+            if (!systemIO.DirectoryExists(new PathString(m_path)))
                 throw new FolderMissingException(Strings.FileBackend.FolderMissingError(m_path));
 
             return systemIO.PathCombine(m_path, SanitizeFilename(remotename));
@@ -286,7 +286,7 @@ namespace Duplicati.Library.Backend
 
             var res = await Utility.Utility.WithTimeout(m_timeouts.ListTimeout, cancelToken, _ =>
             {
-                if (!systemIO.DirectoryExists(m_path))
+                if (!systemIO.DirectoryExists(new PathString(m_path)))
                     throw new FolderMissingException(Strings.FileBackend.FolderMissingError(m_path));
 
                 return ReadFolder(m_path);
@@ -303,7 +303,7 @@ namespace Duplicati.Library.Backend
         /// <param name="folder">The folder to read</param>
         /// <returns>The entries of the folder</returns>
         private List<IFileEntry> ReadFolder(string folder)
-            => systemIO.EnumerateFileEntries(folder)
+            => systemIO.EnumerateFileEntries(new PathString(folder))
                 .Select(entry => (IFileEntry)new FileEntry(SanitizeFilename(entry.Name), entry.Size, entry.LastAccess, entry.LastModification, entry.IsFolder, entry.IsArchived))
                 .ToList();
 
@@ -368,9 +368,9 @@ namespace Duplicati.Library.Backend
 
             var res = await Utility.Utility.WithTimeout(m_timeouts.ListTimeout, cancelToken, _ =>
             {
-                if (!systemIO.DirectoryExists(m_path))
+                if (!systemIO.DirectoryExists(new PathString(m_path)))
                     throw new FolderMissingException(Strings.FileBackend.FolderMissingError(m_path));
-                if (!systemIO.DirectoryExists(listPath))
+                if (!systemIO.DirectoryExists(new PathString(listPath)))
                     throw new FolderMissingException(Strings.FileBackend.FolderMissingError(listPath));
 
                 return ReadFolder(listPath);
@@ -385,7 +385,7 @@ namespace Duplicati.Library.Backend
         {
             PreAuthenticate();
 
-            if (!systemIO.DirectoryExists(m_path))
+            if (!systemIO.DirectoryExists(new PathString(m_path)))
                 throw new FolderMissingException(Strings.FileBackend.FolderMissingError(m_path));
 
             // ResolveContainedPath constrains the result to remain within the backend
@@ -393,13 +393,13 @@ namespace Duplicati.Library.Backend
             // backend-supplied name cannot stat outside the configured destination.
             var fullPath = ResolveContainedPath(SanitizeFilename(path));
 
-            if (systemIO.FileExists(fullPath))
+            if (systemIO.FileExists(new PathString(fullPath)))
             {
                 var fi = new FileInfo(fullPath);
                 return Task.FromResult<IFileEntry?>(new FileEntry(SanitizeFilename(fi.Name), fi.Length, fi.LastAccessTime, fi.LastWriteTime, false, (fi.Attributes & System.IO.FileAttributes.Archive) != 0));
             }
 
-            if (systemIO.DirectoryExists(fullPath))
+            if (systemIO.DirectoryExists(new PathString(fullPath)))
             {
                 var di = new DirectoryInfo(fullPath);
                 return Task.FromResult<IFileEntry?>(new FileEntry(SanitizeFilename(di.Name), 0, di.LastAccessTime, di.LastWriteTime, true, false));
@@ -436,7 +436,7 @@ namespace Duplicati.Library.Backend
             {
                 string targetFilePath = GetRemoteName(targetFilename);
                 long copiedBytes = 0;
-                using (var targetStream = systemIO.FileCreate(targetFilePath))
+                using (var targetStream = systemIO.FileCreate(new PathString(targetFilePath)))
                 using (var timeoutStream = targetStream.ObserveWriteTimeout(m_timeouts.ReadWriteTimeout, false, TimeoutMode.Call))
                 {
                     var buf = new byte[1024 * 1024];
@@ -461,7 +461,7 @@ namespace Duplicati.Library.Backend
             try
             {
                 var utcTime = lastModifiedUtc.Kind == DateTimeKind.Local ? lastModifiedUtc.ToUniversalTime() : lastModifiedUtc;
-                var targetFilePath = GetRemoteName(targetFilename);
+                var targetFilePath = new PathString(GetRemoteName(targetFilename));
                 systemIO.FileSetLastWriteTimeUtc(targetFilePath, utcTime);
                 try
                 {
@@ -488,7 +488,7 @@ namespace Duplicati.Library.Backend
         /// <returns>The opened file</returns>
         private async Task<Stream> OpenReadWithTimeoutAsync(string remotename, CancellationToken cancelToken)
         {
-            var open = Task.Run(() => (Stream)systemIO.FileOpenRead(GetRemoteName(remotename)));
+            var open = Task.Run(() => (Stream)systemIO.FileOpenRead(new PathString(GetRemoteName(remotename))));
             try
             {
                 return await Utility.Utility.WithTimeout(m_timeouts.ReadWriteTimeout, cancelToken, _ => open).ConfigureAwait(false);
@@ -527,24 +527,26 @@ namespace Duplicati.Library.Backend
                 string targetFilePath = GetRemoteName(targetFilename);
                 if (m_moveFile)
                 {
-                    if (systemIO.FileExists(targetFilePath))
-                        systemIO.FileDelete(targetFilePath);
+                    if (systemIO.FileExists(new PathString(targetFilePath)))
+                        systemIO.FileDelete(new PathString(targetFilePath));
 
                     var sourceFileInfo = new FileInfo(sourceFilePath);
                     var sourceFileLength = sourceFileInfo.Exists ? (long?)sourceFileInfo.Length : null;
 
-                    systemIO.FileMove(sourceFilePath, targetFilePath);
+                    systemIO.FileMove(new PathString(sourceFilePath), new PathString(targetFilePath));
                     if (m_verifyDestinationLength)
                         VerifyMatchingSize(targetFilePath, null, sourceFileLength);
                 }
                 else
                 {
-                    systemIO.FileCopy(sourceFilePath, targetFilePath, true);
-                    if (systemIO.FileExists(sourceFilePath))
+                    var sourcePath = new PathString(sourceFilePath);
+                    var targetPath = new PathString(targetFilePath);
+                    systemIO.FileCopy(sourcePath, targetPath, true);
+                    if (systemIO.FileExists(sourcePath))
                     {
                         try
                         {
-                            systemIO.FileSetLastWriteTimeUtc(targetFilePath, systemIO.FileGetLastWriteTimeUtc(sourceFilePath));
+                            systemIO.FileSetLastWriteTimeUtc(targetPath, systemIO.FileGetLastWriteTimeUtc(sourcePath));
                         }
                         catch
                         {
@@ -568,7 +570,7 @@ namespace Duplicati.Library.Backend
         {
             try
             {
-                string targetFilePath = GetRemoteName(remotename);
+                var targetFilePath = new PathString(GetRemoteName(remotename));
                 if (systemIO.FileExists(targetFilePath))
                 {
                     systemIO.FileSetLastWriteTimeUtc(targetFilePath, timestampUtc);
@@ -598,7 +600,7 @@ namespace Duplicati.Library.Backend
             {
                 var source = GetRemoteName(remotename);
                 if (!m_hardlinkGet || !TryCreateHardLink(source, filename))
-                    systemIO.FileCopy(source, filename, true);
+                    systemIO.FileCopy(new PathString(source), new PathString(filename), true);
                 return Task.CompletedTask;
             }
             catch (Exception ex)
@@ -619,8 +621,8 @@ namespace Duplicati.Library.Backend
             try
             {
                 // Neither CreateHardLink nor link() overwrites an existing file
-                if (systemIO.FileExists(target))
-                    systemIO.FileDelete(target);
+                if (systemIO.FileExists(new PathString(target)))
+                    systemIO.FileDelete(new PathString(target));
 
                 var created = OperatingSystem.IsWindows()
                     ? CreateHardLinkW(target, source, IntPtr.Zero)
@@ -645,7 +647,7 @@ namespace Duplicati.Library.Backend
         public async Task DeleteAsync(string remotename, CancellationToken cancelToken)
         {
             await Utility.Utility.WithTimeout(m_timeouts.ShortTimeout, cancelToken, _
-                => systemIO.FileDelete(GetRemoteName(remotename))
+                => systemIO.FileDelete(new PathString(GetRemoteName(remotename)))
             ).ConfigureAwait(false);
         }
 
@@ -654,7 +656,7 @@ namespace Duplicati.Library.Backend
             => await Utility.Utility.WithTimeout(m_timeouts.ShortTimeout, cancelToken, _ =>
             {
                 var path = GetRemoteName(remotename);
-                if (!systemIO.FileExists(path))
+                if (!systemIO.FileExists(new PathString(path)))
                     return (IFileEntry?)null;
 
                 var fi = new FileInfo(path);
@@ -697,11 +699,11 @@ namespace Duplicati.Library.Backend
         /// <inheritdoc />
         public async Task CreateFolderAsync(CancellationToken cancelToken)
         {
-            if (systemIO.DirectoryExists(m_path))
+            if (systemIO.DirectoryExists(new PathString(m_path)))
                 throw new FolderAreadyExistedException();
 
             await Utility.Utility.WithTimeout(m_timeouts.ShortTimeout, cancelToken, _
-                => systemIO.DirectoryCreate(m_path)
+                => systemIO.DirectoryCreate(new PathString(m_path))
             ).ConfigureAwait(false);
         }
 
@@ -748,9 +750,9 @@ namespace Duplicati.Library.Backend
         {
             var source = GetRemoteName(oldname);
             var target = GetRemoteName(newname);
-            if (systemIO.FileExists(target))
-                systemIO.FileDelete(target);
-            systemIO.FileMove(source, target);
+            if (systemIO.FileExists(new PathString(target)))
+                systemIO.FileDelete(new PathString(target));
+            systemIO.FileMove(new PathString(source), new PathString(target));
 
             return Task.CompletedTask;
         }
@@ -760,7 +762,7 @@ namespace Duplicati.Library.Backend
         {
             PreAuthenticate();
 
-            if (!systemIO.DirectoryExists(m_path))
+            if (!systemIO.DirectoryExists(new PathString(m_path)))
                 throw new FolderMissingException(Strings.FileBackend.FolderMissingError(m_path));
 
             // Both names come from the caller and are resolved under the backend root, so
@@ -771,7 +773,7 @@ namespace Duplicati.Library.Backend
             try
             {
                 await Utility.Utility.WithTimeout(m_timeouts.ShortTimeout, cancellationToken, _
-                    => systemIO.FileCreateHardLink(source, target)
+                    => systemIO.FileCreateHardLink(new PathString(source), new PathString(target))
                 ).ConfigureAwait(false);
             }
             catch (Exception ex)
@@ -792,11 +794,11 @@ namespace Duplicati.Library.Backend
             var folder = ResolveContainedPath(SanitizeFilename(path));
             if (string.Equals(systemIO.PathGetFullPath(folder).TrimEnd(System.IO.Path.DirectorySeparatorChar), systemIO.PathGetFullPath(m_path).TrimEnd(System.IO.Path.DirectorySeparatorChar), OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal))
                 throw new ArgumentException("Refusing to delete the backend root folder", nameof(path));
-            if (!systemIO.DirectoryExists(folder))
+            if (!systemIO.DirectoryExists(new PathString(folder)))
                 return;
 
             await Utility.Utility.WithTimeout(m_timeouts.ListTimeout, cancellationToken, _
-                => systemIO.DirectoryDelete(folder, true)
+                => systemIO.DirectoryDelete(new PathString(folder), true)
             ).ConfigureAwait(false);
         }
 

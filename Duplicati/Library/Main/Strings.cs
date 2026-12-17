@@ -212,7 +212,7 @@ namespace Duplicati.Library.Main.Strings
         public static string UploadUnchangedBackupsShort { get { return LC.L(@"Upload empty backup files"); } }
         public static string QuotasizeLong { get { return LC.L(@"Set a limit to the amount of storage used on the backend (by this backup). This is in addition to the full backend quota, if available. Note: Backups will continue past the quota. This only creates warnings and error messages."); } }
         public static string QuotasizeShort { get { return LC.L(@"Limit storage use"); } }
-        public static string QuotaWarningThresholdLong { get { return LC.L(@"Set a threshold for when to warn about the backend quota being nearly exceeded. It is given as a percentage, and a warning is generated if the amount of available quota is less than this percentage of the total backup size. If the backend does not report the quota information, this value will be ignored."); } }
+        public static string QuotaWarningThresholdLong { get { return LC.L(@"Set a threshold for when to warn about the backend quota being nearly exceeded. It is given as a percentage, and a warning is generated if the amount of available quota is less than this percentage of the total backup size. If the backend does not report the quota information, this value will be ignored. The same percentage sets when to warn that the newest version is close to the limit set with --keep-size."); } }
         public static string QuotaWarningThresholdShort { get { return LC.L(@"Threshold for warning about low quota"); } }
         public static string QuotaDisableLong(string optionname) { return LC.L(@"Disable the quota reported by the backend. The option --{0} can still be used to set a manual quota", optionname); }
         public static string QuotaDisableShort { get { return LC.L(@"Disable backend quota"); } }
@@ -325,6 +325,8 @@ namespace Duplicati.Library.Main.Strings
         public static string FilereadbuffersizeDeprecated { get { return LC.L(@"The option --{0} is no longer used and has been deprecated.", "file-read-buffer-size"); } }
         public static string AllowpassphrasechangeLong { get { return LC.L(@"Use this option to allow the passphrase to change. Note that this option is not permitted for a backup or repair operation."); } }
         public static string AllowpassphrasechangeShort { get { return LC.L(@"Allow the passphrase to change"); } }
+        public static string AllowunencryptedvolumesLong { get { return LC.L(@"Use this option to read remote volumes that are not encrypted, even though the backup uses encryption. This is needed if the destination has both encrypted and unencrypted volumes, for example after changing the volumes with the recovery tool. Without the option such volumes are refused, as anyone with access to the destination could have placed them there. New volumes are always encrypted."); } }
+        public static string AllowunencryptedvolumesShort { get { return LC.L(@"Accept unencrypted volumes in an encrypted backup"); } }
         public static string ListsetsonlyLong { get { return LC.L(@"Use this option to only list filesets and avoid traversing file names and other metadata which slows down the process."); } }
         public static string ListsetsonlyShort { get { return LC.L(@"List only filesets"); } }
 
@@ -591,6 +593,7 @@ namespace Duplicati.Library.Main.Strings
     internal static class BackendMananger
     {
         public static string EncryptionModuleNotFound(string name) { return LC.L(@"The encryption module {0} was not found", name); }
+        public static string UnencryptedRemoteFile(string filename) { return LC.L(@"The remote file {0} is not encrypted, but the backup uses encryption. The file is not used, as anyone with access to the destination could have placed it there. If the destination is supposed to have unencrypted files, set --{1} to accept them.", filename, "allow-unencrypted-volumes"); }
     }
 
 }

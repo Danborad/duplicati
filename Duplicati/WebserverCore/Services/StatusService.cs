@@ -40,8 +40,6 @@ public class StatusService(
 {
     public ServerStatusDto GetStatus()
     {
-        var task = queueRunnerService.GetCurrentTask();
-
         var status = new ServerStatusDto
         {
             UpdatedVersion = GetUpdatedVersion(),
@@ -49,7 +47,8 @@ public class StatusService(
             UpdateCheckError = updatePollThread.LastCheckError,
             UpdateCheckFinished = updatePollThread.LastCheckFinished,
             UpdateDownloadProgress = updatePollThread.DownloadProgess,
-            ActiveTask = task == null ? null : new Tuple<long, string?>(task.TaskID, task.BackupID),
+            ActiveTask = GetActiveTaskInfo(),
+            ActiveTasks = GetActiveTasksInfo(),
             SchedulerQueueIds = queueRunnerService.GetQueueWithIds(),
             ProposedSchedule = scheduler.GetProposedSchedule(),
             LastEventID = eventPollNotify.EventNo,
@@ -75,10 +74,27 @@ public class StatusService(
         status.SuggestedStatusIcon = MapStateToIcon();
     }
 
-    private SuggestedStatusIcon MapStateToIcon()
+    /// <summary>
+    /// Gets the ID and backup ID of the running task; the status has room for one, so it is the first running task
+    /// </summary>
+    /// <returns>The IDs of the running task, or null if no task runs</returns>
+    internal Tuple<long, string?>? GetActiveTaskInfo()
+        => queueRunnerService.GetActiveTasks().FirstOrDefault() is { } task
+            ? new Tuple<long, string?>(task.TaskID, task.BackupID)
+            : null;
+
+    /// <summary>
+    /// Gets the IDs and backup IDs of all running tasks
+    /// </summary>
+    /// <returns>The IDs of the running tasks, in the order of the queue</returns>
+    internal IList<Tuple<long, string?>> GetActiveTasksInfo()
+        => queueRunnerService.GetActiveTasks()
+            .Select(task => new Tuple<long, string?>(task.TaskID, task.BackupID))
+            .ToList();
+
+    internal SuggestedStatusIcon MapStateToIcon()
     {
-        var task = queueRunnerService.GetCurrentTask();
-        if (task == null)
+        if (queueRunnerService.GetActiveTasks().Count == 0)
         {
             if (liveControls.State == LiveControls.LiveControlState.Paused)
                 return SuggestedStatusIcon.Paused;

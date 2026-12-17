@@ -49,6 +49,60 @@ internal static class PartitionTableSynthesizer
     private const int PartitionEntrySize = PartitionConstants.GptPartitionEntrySize;
 
     /// <summary>
+    /// The size of the MBR area before the partition entries: boot code,
+    /// disk signature (offset 440) and two reserved bytes.
+    /// </summary>
+    internal const int MbrBootCodeSize = 446;
+
+    /// <summary>
+    /// The size of the master boot record.
+    /// </summary>
+    internal const int MbrSectorSize = 512;
+
+    /// <summary>
+    /// The status byte of an MBR partition entry that marks the partition active (bootable).
+    /// </summary>
+    private const byte MbrActiveStatus = 0x80;
+
+    /// <summary>
+    /// Gets the start offsets of the primary partitions that a master boot record marks active.
+    /// </summary>
+    /// <param name="mbr">The master boot record.</param>
+    /// <param name="sectorSize">The sector size in bytes.</param>
+    /// <returns>The start offsets in bytes.</returns>
+    internal static IReadOnlySet<long> GetActiveMbrStartOffsets(ReadOnlySpan<byte> mbr, int sectorSize)
+    {
+        var offsets = new HashSet<long>();
+        for (var i = 0; i < 4; i++)
+        {
+            var entry = mbr.Slice(MbrBootCodeSize + i * 16, 16);
+            if (entry[0] == MbrActiveStatus && entry[4] != 0)
+                offsets.Add((long)BinaryPrimitives.ReadUInt32LittleEndian(entry[8..]) * sectorSize);
+        }
+
+        return offsets;
+    }
+
+    /// <summary>
+    /// Gets the partition type bytes of the primary partitions in a master boot record.
+    /// </summary>
+    /// <param name="mbr">The master boot record.</param>
+    /// <param name="sectorSize">The sector size in bytes.</param>
+    /// <returns>The type byte of each used entry, by start offset in bytes.</returns>
+    internal static IReadOnlyDictionary<long, byte> GetMbrTypeBytes(ReadOnlySpan<byte> mbr, int sectorSize)
+    {
+        var typeBytes = new Dictionary<long, byte>();
+        for (var i = 0; i < 4; i++)
+        {
+            var entry = mbr.Slice(MbrBootCodeSize + i * 16, 16);
+            if (entry[4] != 0)
+                typeBytes[(long)BinaryPrimitives.ReadUInt32LittleEndian(entry[8..]) * sectorSize] = entry[4];
+        }
+
+        return typeBytes;
+    }
+
+    /// <summary>
     /// Synthesizes a partition table (MBR or GPT) from geometry metadata into a byte array.
     /// Auto-detects whether to create MBR or GPT based on the metadata.
     /// </summary>
@@ -77,8 +131,7 @@ internal static class PartitionTableSynthesizer
         var sectorSize = metadata.Disk?.SectorSize ?? MbrSize;
         var mbrData = new byte[sectorSize];
 
-        // Boot code area (first 446 bytes) - typically zeros for new MBR
-        // Could copy from original if available, but zeros are fine for restore
+        WriteBootCode(mbrData, metadata);
 
         // Partition entries start at offset 446
         int partitionEntryOffset = 446;
@@ -110,6 +163,21 @@ internal static class PartitionTableSynthesizer
     }
 
     /// <summary>
+    /// Writes the boot code area (first 446 bytes) of an MBR or protective MBR: boot
+    /// code and disk signature from the backup when recorded. Without them a BIOS
+    /// system does not boot, and Windows boot configuration refers to an MBR disk by
+    /// its signature. Older backups did not record them and get zeros, as before.
+    /// </summary>
+    /// <param name="mbrData">The zeroed buffer that starts with the MBR.</param>
+    /// <param name="metadata">The geometry metadata.</param>
+    private static void WriteBootCode(byte[] mbrData, GeometryMetadata metadata)
+    {
+        var bootCode = metadata.PartitionTable?.BootCode;
+        if (bootCode != null && bootCode.Length == MbrBootCodeSize)
+            bootCode.CopyTo(mbrData, 0);
+    }
+
+    /// <summary>
     /// Writes a single MBR partition entry to the specified offset.
     /// </summary>
     /// <param name="mbrData">The MBR data buffer.</param>
@@ -118,9 +186,10 @@ internal static class PartitionTableSynthesizer
     /// <param name="sectorSize">The sector size in bytes.</param>
     private static void WriteMBRPartitionEntry(byte[] mbrData, int offset, PartitionGeometry part, int sectorSize)
     {
-        // Status byte (0x80 = bootable, 0x00 = not bootable)
-        // Default to not bootable, could be enhanced to detect bootable partitions
-        mbrData[offset] = 0x00;
+        // Status byte (0x80 = bootable, 0x00 = not bootable). The MBR boot code of
+        // a BIOS system starts the active partition. Older backups did not record
+        // it and get no active partition, as before.
+        mbrData[offset] = part.Bootable == true ? MbrActiveStatus : (byte)0x00;
 
         // CHS start (3 bytes) - use LBA translation or zeros
         // Modern systems use LBA, so we can set these to 0xFF for invalid CHS
@@ -128,8 +197,12 @@ internal static class PartitionTableSynthesizer
         mbrData[offset + 2] = 0xFF;
         mbrData[offset + 3] = 0xFF;
 
-        // Partition type byte
-        mbrData[offset + 4] = MbrPartitionTypes.ToTypeByte(part.FilesystemType, part.Type);
+        // Partition type byte. Use the recorded one: the filesystem type does not tell
+        // hidden, recovery, Linux, swap or LVM partitions apart. Older backups did not
+        // record it and get the derived type, as before.
+        mbrData[offset + 4] = part.MbrTypeByte is byte typeByte and not 0
+            ? typeByte
+            : MbrPartitionTypes.ToTypeByte(part.FilesystemType, part.Type);
 
         // CHS end (3 bytes) - use LBA translation or zeros
         mbrData[offset + 5] = 0xFF;
@@ -188,8 +261,7 @@ internal static class PartitionTableSynthesizer
     /// <param name="diskSectors">The total number of sectors on the disk.</param>
     private static void WriteProtectiveMBR(byte[] gptData, GeometryMetadata metadata, int sectorSize, long diskSectors)
     {
-        // Boot code (first 446 bytes) - zeros
-        gptData.AsSpan(0, 446).Clear();
+        WriteBootCode(gptData, metadata);
 
         // Partition entry 1 (at offset 446): Protective MBR entry
         // Status byte
@@ -264,8 +336,10 @@ internal static class PartitionTableSynthesizer
         long lastUsableLba = diskSectors - partitionEntriesSectors - 2;
         BinaryPrimitives.WriteInt64LittleEndian(gptData.AsSpan(headerOffset + 48, 8), lastUsableLba);
 
-        // Disk GUID - generate new or use from metadata if available
-        var diskGuid = Guid.NewGuid();
+        // Disk GUID from the backup when recorded: Windows boot configuration
+        // refers to the system disk by it, so a new GUID makes the restored
+        // system fail to boot (0xc000000e). Older backups did not record it.
+        var diskGuid = metadata.PartitionTable?.DiskGuid ?? Guid.NewGuid();
         diskGuid.ToByteArray().CopyTo(gptData, headerOffset + 56);
 
         // Partition entry LBA: 2 (entries start at LBA 2)
@@ -339,7 +413,7 @@ internal static class PartitionTableSynthesizer
     private static void WriteGPTPartitionEntry(byte[] entriesData, int offset, PartitionGeometry part, int sectorSize)
     {
         // Partition type GUID (16 bytes)
-        var typeGuid = GptPartitionTypeGuids.ToGuid(part.Type);
+        var typeGuid = GptPartitionTypeGuids.ToGuid(part.GptTypeGuid, part.Type);
         typeGuid.ToByteArray().CopyTo(entriesData, offset + 0);
 
         // Unique partition GUID (16 bytes) - use VolumeGuid if available, otherwise generate
@@ -355,8 +429,8 @@ internal static class PartitionTableSynthesizer
         long endLba = startLba + sizeInSectors - 1;
         BinaryPrimitives.WriteInt64LittleEndian(entriesData.AsSpan(offset + 40, 8), endLba);
 
-        // Attributes (8 bytes) - default to 0
-        BinaryPrimitives.WriteInt64LittleEndian(entriesData.AsSpan(offset + 48, 8), (long)0);
+        // Attributes (8 bytes) - older backups did not record them and get 0, as before
+        BinaryPrimitives.WriteInt64LittleEndian(entriesData.AsSpan(offset + 48, 8), part.GptAttributes ?? 0);
 
         // Partition name (72 bytes, UTF-16LE)
         string name = part.Name ?? "";

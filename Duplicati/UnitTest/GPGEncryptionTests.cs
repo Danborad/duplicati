@@ -74,6 +74,11 @@ public class GPGEncryptionTests
     }
 
     /// <summary>
+    /// What gpg reports for a file it decrypted. The stand-in also writes it when encrypting, where it is not read
+    /// </summary>
+    private static readonly string[] DecryptedStatus = ["BEGIN_DECRYPTION", "PLAINTEXT 62 0 ", "DECRYPTION_OKAY", "END_DECRYPTION"];
+
+    /// <summary>
     /// Writes the stand-in for gpg as a script and returns its path
     /// </summary>
     private string CreateFakeGpg(FakeGpg fake)
@@ -90,6 +95,9 @@ public class GPGEncryptionTests
             ps.Append($"Start-Sleep -Milliseconds {fake.DelayMilliseconds}; ");
             if (fake.ErrorMessage != null)
                 ps.Append($"[Console]::Error.WriteLine('{fake.ErrorMessage}'); ");
+            if (fake.ExitCode == 0)
+                foreach (var status in DecryptedStatus)
+                    ps.Append($"[Console]::Error.WriteLine('[GNUPG:] {status}'); ");
             if (fake.ReadInput)
                 ps.Append("$o = [Console]::OpenStandardOutput(); $o.Write($b, $n, $b.Length - $n); $o.Flush(); ");
             ps.Append($"exit {fake.ExitCode}");
@@ -113,6 +121,9 @@ public class GPGEncryptionTests
             sh.Append($"sleep {fake.DelayMilliseconds / 1000.0:0.###}\n".Replace(',', '.'));
             if (fake.ErrorMessage != null)
                 sh.Append($"echo '{fake.ErrorMessage}' >&2\n");
+            if (fake.ExitCode == 0)
+                foreach (var status in DecryptedStatus)
+                    sh.Append($"echo '[GNUPG:] {status}' >&2\n");
             if (fake.ReadInput)
                 sh.Append("cat \"$t\"\nrm -f \"$t\"\n");
             sh.Append($"exit {fake.ExitCode}\n");
@@ -125,7 +136,7 @@ public class GPGEncryptionTests
     }
 
     private static GPGEncryption CreateGpg(string program)
-        => new GPGEncryption("passphrase", new Dictionary<string, string> { [GPGEncryption.COMMANDLINE_OPTIONS_PATH] = program });
+        => new GPGEncryption("passphrase", new Dictionary<string, string?> { [GPGEncryption.COMMANDLINE_OPTIONS_PATH] = program });
 
     private static byte[] RandomData(int size)
     {
@@ -366,7 +377,7 @@ public class GPGEncryptionTests
     private const string Secret = "do-not-log-me";
 
     private static GPGEncryption CreateGpgWithSecretSwitch(string program)
-        => new GPGEncryption("the-passphrase", new Dictionary<string, string>
+        => new GPGEncryption("the-passphrase", new Dictionary<string, string?>
         {
             [GPGEncryption.COMMANDLINE_OPTIONS_PATH] = program,
             ["gpg-encryption-switches"] = $"--passphrase {Secret} --compress-algo none",
@@ -397,7 +408,7 @@ public class GPGEncryptionTests
     public void ARecipientEncryptsToThePublicKey()
     {
         var program = CreateFakeGpg(new FakeGpg());
-        var gpg = new GPGEncryption("the-passphrase", new Dictionary<string, string>
+        var gpg = new GPGEncryption("the-passphrase", new Dictionary<string, string?>
         {
             [GPGEncryption.COMMANDLINE_OPTIONS_PATH] = program,
             ["gpg-encryption-recipient"] = " Backup Key <backup@example.com> ",
@@ -420,7 +431,7 @@ public class GPGEncryptionTests
     public void AnEncryptionCommandTakesPrecedenceOverTheRecipient()
     {
         var program = CreateFakeGpg(new FakeGpg());
-        var gpg = new GPGEncryption("the-passphrase", new Dictionary<string, string>
+        var gpg = new GPGEncryption("the-passphrase", new Dictionary<string, string?>
         {
             [GPGEncryption.COMMANDLINE_OPTIONS_PATH] = program,
             ["gpg-encryption-recipient"] = "backup@example.com",
@@ -470,7 +481,7 @@ public class GPGEncryptionTests
     /// <summary>
     /// Runs gpg the way the options say, and returns the arguments it got for encryption and for decryption
     /// </summary>
-    private (string Encrypt, string Decrypt) GpgArguments(Dictionary<string, string> options)
+    private (string Encrypt, string Decrypt) GpgArguments(Dictionary<string, string?> options)
     {
         var argumentsFile = Path.Combine(m_folder, "arguments");
         options[GPGEncryption.COMMANDLINE_OPTIONS_PATH] = CreateFakeGpg(new FakeGpg { ArgumentsFile = argumentsFile });
@@ -490,7 +501,7 @@ public class GPGEncryptionTests
     [Test]
     public void TheCipherAlgorithmIsPassedWhenEncrypting()
     {
-        var (encrypt, decrypt) = GpgArguments(new Dictionary<string, string> { ["gpg-encryption-cipher-algo"] = "AES256" });
+        var (encrypt, decrypt) = GpgArguments(new Dictionary<string, string?> { ["gpg-encryption-cipher-algo"] = "AES256" });
 
         Assert.That(encrypt, Does.Contain("--cipher-algo AES256"));
         Assert.That(encrypt.IndexOf("--cipher-algo", StringComparison.Ordinal), Is.LessThan(encrypt.IndexOf("--symmetric", StringComparison.Ordinal)), "Options go before the command");
@@ -503,10 +514,10 @@ public class GPGEncryptionTests
     [Test]
     public void TheCipherAlgorithmIsNotPassedByDefault()
     {
-        var (encrypt, _) = GpgArguments(new Dictionary<string, string>());
+        var (encrypt, _) = GpgArguments(new Dictionary<string, string?>());
         Assert.That(encrypt, Does.Not.Contain("--cipher-algo"));
 
-        var (fromSwitches, _) = GpgArguments(new Dictionary<string, string> { ["gpg-encryption-switches"] = "--cipher-algo TWOFISH" });
+        var (fromSwitches, _) = GpgArguments(new Dictionary<string, string?> { ["gpg-encryption-switches"] = "--cipher-algo TWOFISH" });
         Assert.That(fromSwitches, Does.Contain("--cipher-algo TWOFISH"));
     }
 
@@ -521,6 +532,15 @@ public class GPGEncryptionTests
         Assert.That(option.Type, Is.EqualTo(Library.Interface.CommandLineArgument.ArgumentType.Enumeration));
         Assert.That(option.ValidValues, Does.Contain("AES256").And.Contain("TWOFISH").And.Contain("CAMELLIA256"));
         Assert.That(option.DefaultValue, Is.Null.Or.Empty);
+    }
+
+    /// <summary>
+    /// The program path given without a value means the same as leaving it out: GPG is searched for
+    /// </summary>
+    [Test]
+    public void AProgramPathWithoutAValueIsIgnored()
+    {
+        Assert.DoesNotThrow(() => new GPGEncryption("passphrase", new Dictionary<string, string?> { [GPGEncryption.COMMANDLINE_OPTIONS_PATH] = null }).Dispose());
     }
 
     private static bool HasExited(int pid)

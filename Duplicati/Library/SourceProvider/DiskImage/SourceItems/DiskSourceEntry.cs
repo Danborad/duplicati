@@ -100,14 +100,38 @@ internal class DiskSourceEntry(SourceProvider provider, IRawDisk disk, string su
                 Size = 0, // Will be updated below
                 HasProtectiveMbr = table.TableType == PartitionTableType.GPT,
                 HeaderSize = table.TableType == PartitionTableType.GPT ? 92 : 0,
+                // Kept so a whole-disk restore writes it back instead of a new
+                // one (see PartitionTableSynthesizer)
+                DiskGuid = (table as GPT)?.DiskGuid,
                 MbrSize = table.TableType == PartitionTableType.MBR ? 512 : 0
             };
+
+            // Start offsets of the MBR partitions marked active (bootable)
+            IReadOnlySet<long>? activeMbrStartOffsets = null;
+            // Type bytes of the MBR primary partitions, by start offset
+            IReadOnlyDictionary<long, byte>? mbrTypeBytes = null;
 
             // Get the actual partition table data size
             try
             {
                 using var tableData = await table.GetPartitionTableDataAsync(cancellationToken);
                 geometryMetadata.PartitionTable.Size = tableData.Length;
+
+                // Keep the boot code, disk signature and active partition, so a
+                // whole-disk restore writes them back (see PartitionTableSynthesizer).
+                // The data of a GPT disk starts with the protective MBR.
+                if (table.TableType is PartitionTableType.MBR or PartitionTableType.GPT && tableData.Length >= PartitionTableSynthesizer.MbrSectorSize)
+                {
+                    var mbr = new byte[PartitionTableSynthesizer.MbrSectorSize];
+                    tableData.Position = 0;
+                    await tableData.ReadExactlyAsync(mbr, cancellationToken).ConfigureAwait(false);
+                    geometryMetadata.PartitionTable.BootCode = mbr[..PartitionTableSynthesizer.MbrBootCodeSize];
+                    if (table.TableType == PartitionTableType.MBR)
+                    {
+                        activeMbrStartOffsets = PartitionTableSynthesizer.GetActiveMbrStartOffsets(mbr, disk.SectorSize);
+                        mbrTypeBytes = PartitionTableSynthesizer.GetMbrTypeBytes(mbr, disk.SectorSize);
+                    }
+                }
             }
             catch
             {
@@ -126,6 +150,8 @@ internal class DiskSourceEntry(SourceProvider provider, IRawDisk disk, string su
             {
                 partitions.Add(partition);
 
+                var gptPartition = table.TableType == PartitionTableType.GPT ? partition as BasePartition : null;
+
                 // Add partition geometry to the consolidated metadata
                 geometryMetadata.Partitions.Add(new PartitionGeometry
                 {
@@ -136,11 +162,15 @@ internal class DiskSourceEntry(SourceProvider provider, IRawDisk disk, string su
                     Name = partition.Name,
                     FilesystemType = partition.FilesystemType,
                     VolumeGuid = partition.VolumeGuid,
-                    TableType = partition.PartitionTable.TableType
+                    TableType = partition.PartitionTable.TableType,
+                    Bootable = activeMbrStartOffsets?.Contains(partition.StartOffset),
+                    MbrTypeByte = mbrTypeBytes != null && mbrTypeBytes.TryGetValue(partition.StartOffset, out var mbrTypeByte) ? mbrTypeByte : null,
+                    GptTypeGuid = gptPartition?.TypeGuid,
+                    GptAttributes = gptPartition?.Attributes
                 });
 
                 // Create partition source entry which will add filesystem geometry
-                var partitionEntry = new PartitionSourceEntry(this.Path, partition, provider.TreatFilesystemAsUnknown);
+                var partitionEntry = new PartitionSourceEntry(this.Path, partition, provider.TreatFilesystemAsUnknown, provider.SkipNtfsSystemFiles);
 
                 // Pre-enumerate to collect filesystem geometry
                 await foreach (var child in partitionEntry.Enumerate(cancellationToken))
@@ -171,7 +201,7 @@ internal class DiskSourceEntry(SourceProvider provider, IRawDisk disk, string su
             // Then yield the actual partition and filesystem entries
             foreach (var partition in partitions)
             {
-                var pse = new PartitionSourceEntry(this.Path, partition, provider.TreatFilesystemAsUnknown);
+                var pse = new PartitionSourceEntry(this.Path, partition, provider.TreatFilesystemAsUnknown, provider.SkipNtfsSystemFiles);
                 if (string.IsNullOrEmpty(subpathmarker) || IsPartitionPathMatch(pse.Path, subpathmarker))
                     yield return pse;
             }

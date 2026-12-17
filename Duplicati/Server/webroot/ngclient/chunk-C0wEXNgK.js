@@ -1,0 +1,1 @@
+import{l as u}from"./main-5M3ZQZAI.js";export{u as RelativeTimePipe};

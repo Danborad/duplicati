@@ -50,7 +50,7 @@
                 </select>
             </div>
 
-            <div class="input text search overlayButton multiple" style="max-width: none">
+            <div class="input text search overlay-button multiple" style="max-width: none">
                 <label for="searchfilter" translate>Search for files</label>
                 <input type="search" id="searchfilter" name="searchfilter" ng-model="SearchFilter" placeholder="{{'Type to highlight files' | translate}}" ng-on-enter-press="doSearch()" ng-on-escape-press="clearSearch()" />
                 <a href id="searchfiltersubmit" class="button" ng-click="doSearch()" ng-cancelsearch="clearSearch()" ng-enabled="!Searching">
@@ -65,7 +65,7 @@
             </div>
 
             <div class="resizable filepicker">
-                <restore-file-picker id="restore_file_picker" ng-sources="Paths" ng-backup-id="BackupID" ng-timestamp="filesetStamps[RestoreVersion + '']" treedata="treedata" ng-selected="Selected" ng-search-filter="SearchFilter" ng-search-mode="InSearchMode" ng-version="RestoreVersion"></restore-file-picker>
+                <restore-file-picker id="restore-file-picker" ng-sources="Paths" ng-backup-id="BackupID" ng-timestamp="filesetStamps[RestoreVersion + '']" treedata="treedata" ng-selected="Selected" ng-search-filter="SearchFilter" ng-search-mode="InSearchMode" ng-version="RestoreVersion"></restore-file-picker>
             </div>
             <!-- <div ng-repeat="value in Selected" >{{value}}</div> -->
             <div class="buttons">
@@ -93,7 +93,7 @@
             </div>
             <div ng-show="RestoreLocation == 'download'" translate>The files are restored to a temporary folder on the server, packed into one file, and offered in a notification. Use it for a few files, as a large restore needs the space twice.</div>
 
-            <div ng-show="HideFolderBrowser" class="input text overlayButton multiple" style="max-width: none">
+            <div ng-show="HideFolderBrowser" class="input text overlay-button multiple" style="max-width: none">
                 <label for="restore_path" translate>Folder path</label>
                 <input type="text" name="restore_path" id="restore_path" ng-model="RestorePath" placeholder="{{'Enter the destination path' | translate}}" />
                 <a href id="file_targetFolderPathAdd" class="button" ng-click="HideFolderBrowser = false" translate>Browse</a>
@@ -110,9 +110,9 @@
                     <a href ng-click="HideFolderBrowser = true" style="float: right; margin-right: 10px;" translate>Manually type path</a>
                 </div>
 
-                <label for="folder_path_picker" translate>Folder path</label>
+                <label for="folder-path-picker" translate>Folder path</label>
                 <div class="resizable filepicker" style="clear: both;">
-                    <destination-folder-picker id="folder_path_picker" ng-model="RestorePath" ng-show-hidden="ShowHiddenFolders" ng-hide-user-node="false"></destination-folder-picker>
+                    <destination-folder-picker id="folder-path-picker" ng-model="RestorePath" ng-show-hidden="ShowHiddenFolders" ng-hide-user-node="false"></destination-folder-picker>
                 </div>
             </div>
 

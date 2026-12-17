@@ -54,7 +54,7 @@ namespace Duplicati.Library.Encryption.Strings
 GPG could not ask for the passphrase of the private key. Give it with --{1}. If it is also the passphrase of the backup, setting --{2} to ""--pinentry-mode loopback"" is enough, so GPG uses that.", message, decryptionpassphraseoption, decryptionswitchesoption); }
         public static string GpgdecryptionpassphraseShort { get { return LC.L(@"The passphrase of the private key"); } }
         public static string GpgdecryptionpassphraseLong(string loopbackoption) { return LC.L(@"Use this option to give GPG the passphrase of the private key that decrypts the files, when the files are encrypted to a public key. It is only used to decrypt, so the passphrase of the backup, which the local database checks, stays the same, and a backup can be repaired or recreated without changing it. The option also passes {0} to GPG, so GPG takes the passphrase instead of asking for it.", loopbackoption); }
-        public static string GPGExecuteError(string program, string args, string message) { return LC.L(@"Failed to execute GPG with ""{0} {1}"": {2}", program, args, message); }
+        public static string GPGExecuteError(string? program, string args, string message) { return LC.L(@"Failed to execute GPG with ""{0} {1}"": {2}", program, args, message); }
         public static string GpgprogrampathLong { get { return LC.L(@"The path to the GNU Privacy Guard program. If not supplied, {AppName} will search for ""gpg2"" and ""gpg"" on the system."); } }
         public static string GpgprogrampathShort { get { return LC.L(@"The path to GnuPG"); } }
         public static string GpgencryptionenablearmorLong { get { return LC.L(@"Use this option to supply the --armor option to GPG. The files will be larger but can be sent as pure text files."); } }
@@ -71,6 +71,8 @@ GPG could not ask for the passphrase of the private key. Give it with --{1}. If 
     internal static class GPGStreamWrapper
     {
         public static string DecryptionError(string message) { return LC.L(@"Decryption failed: {0}", message); }
+        public static string NotEncrypted { get { return LC.L(@"GPG did not report that it decrypted the data, so the file is not encrypted, or has data that is not encrypted. It is not used, as anyone could have made it"); } }
+        public static string UnexpectedPublicKey(string encryptionmodule) { return LC.L(@"The file is encrypted to a public key, but the backup uses the encryption module {0}. It is not used, as anyone with the public key could have made it. If the backup has such files, set --encryption-module=gpg to read them", encryptionmodule); }
         public static string GPGFlushError { get { return LC.L(@"Failure while invoking GnuPG, program won't flush output"); } }
         public static string GPGTerminateError { get { return LC.L(@"Failure while invoking GnuPG, program won't terminate"); } }
     }
